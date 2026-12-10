@@ -1,0 +1,250 @@
+"""SQLite storage for the local Nobles Academic report app."""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = BASE_DIR / "data"
+DB_PATH = DATA_DIR / "nobles_academic.sqlite3"
+
+JUNIOR_SUBJECTS = [
+    "Agricultural Science",
+    "Basic Science",
+    "Basic Technology",
+    "Business Studies",
+    "Christian Religious Studies",
+    "Creative and Cultural Arts",
+    "Digital Technology",
+    "English Language",
+    "French",
+    "History",
+    "Home Economics",
+    "Ibibio",
+    "Mathematics",
+    "Music",
+    "Physical and Health Education",
+    "Social Studies",
+    "Horticulture and Crop Production",
+]
+
+SENIOR_SUBJECTS = [
+    "English Studies",
+    "Mathematics",
+    "Civic Education",
+    "Government",
+    "Technical Drawing",
+    "Biology",
+    "Practical Biology",
+    "Agricultural Science",
+    "Christian Religious Studies",
+    "Computer Studies",
+    "Financial Accounting",
+    "Commerce",
+    "Data Processing",
+    "Digital Technology",
+    "Literature-in-English",
+    "Ibibio",
+    "Physics",
+    "Chemistry",
+    "Economics",
+    "Geography",
+    "Further Mathematics",
+    "Food and Nutrition",
+    "French",
+]
+
+GRADE_SEED = [
+    (95, 100, "A++", "Superlative", 5.0),
+    (85, 94.999, "A+", "Outstanding", 4.5),
+    (75, 84.999, "A", "Excellent", 4.0),
+    (70, 74.999, "B++", "Wonderful", 3.5),
+    (65, 69.999, "B+", "Very Good", 3.0),
+    (60, 64.999, "B", "Good", 2.5),
+    (55, 59.999, "C+", "Credit", 2.0),
+    (50, 54.999, "C", "Merit", 1.5),
+    (45, 49.999, "D", "Pass", 1.0),
+    (40, 44.999, "E", "Fair", 0.5),
+    (0, 39.999, "F", "Fail", 0.0),
+]
+
+DEFAULT_SETTINGS = {
+    "school_name": "Nobles International School",
+    "school_address": "Atan Offot, Behind State Secretariat, Uyo, Akwa Ibom State, Nigeria",
+    "school_phone": "234-7073336268",
+    "school_email": "noblesuyo@gmail.com",
+    "principal_name": "",
+    "principal_title": "Head Principal",
+}
+
+
+def connect() -> sqlite3.Connection:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def init_db() -> None:
+    with connect() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS classes (
+                id INTEGER PRIMARY KEY,
+                level TEXT NOT NULL CHECK(level IN ('Junior','Senior')),
+                class_name TEXT NOT NULL,
+                arm TEXT NOT NULL DEFAULT '',
+                class_teacher TEXT NOT NULL DEFAULT '',
+                active INTEGER NOT NULL DEFAULT 1,
+                UNIQUE(level, class_name, arm)
+            );
+            CREATE TABLE IF NOT EXISTS students (
+                id INTEGER PRIMARY KEY,
+                class_id INTEGER NOT NULL REFERENCES classes(id),
+                admission_no TEXT NOT NULL,
+                name TEXT NOT NULL,
+                sex TEXT NOT NULL DEFAULT '',
+                active INTEGER NOT NULL DEFAULT 1,
+                UNIQUE(class_id, admission_no)
+            );
+            CREATE TABLE IF NOT EXISTS subjects (
+                id INTEGER PRIMARY KEY,
+                level TEXT NOT NULL CHECK(level IN ('Junior','Senior')),
+                name TEXT NOT NULL,
+                credit REAL NOT NULL DEFAULT 1,
+                active INTEGER NOT NULL DEFAULT 1,
+                UNIQUE(level, name)
+            );
+            CREATE TABLE IF NOT EXISTS reports (
+                id INTEGER PRIMARY KEY,
+                student_id INTEGER NOT NULL REFERENCES students(id),
+                session TEXT NOT NULL,
+                term TEXT NOT NULL,
+                report_type TEXT NOT NULL CHECK(report_type IN ('Term Report','Mid-term Report')),
+                class_teacher_comment TEXT NOT NULL DEFAULT '',
+                academic_manager_comment TEXT NOT NULL DEFAULT '',
+                days_present INTEGER,
+                days_open INTEGER,
+                closing_date TEXT NOT NULL DEFAULT '',
+                resumption_date TEXT NOT NULL DEFAULT '',
+                promotion_status TEXT NOT NULL DEFAULT '',
+                UNIQUE(student_id, session, term, report_type)
+            );
+            CREATE TABLE IF NOT EXISTS scores (
+                id INTEGER PRIMARY KEY,
+                report_id INTEGER NOT NULL REFERENCES reports(id) ON DELETE CASCADE,
+                subject_id INTEGER NOT NULL REFERENCES subjects(id),
+                first_score REAL,
+                second_score REAL,
+                exam_score REAL,
+                UNIQUE(report_id, subject_id)
+            );
+            CREATE TABLE IF NOT EXISTS ratings (
+                report_id INTEGER NOT NULL REFERENCES reports(id) ON DELETE CASCADE,
+                domain TEXT NOT NULL,
+                trait TEXT NOT NULL,
+                rating INTEGER,
+                PRIMARY KEY(report_id, domain, trait)
+            );
+            CREATE TABLE IF NOT EXISTS grades (
+                id INTEGER PRIMARY KEY,
+                minimum REAL NOT NULL,
+                maximum REAL NOT NULL,
+                letter TEXT NOT NULL,
+                remark TEXT NOT NULL,
+                points REAL NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_students_class_name ON students(class_id, name);
+            CREATE INDEX IF NOT EXISTS idx_reports_context ON reports(session, term, report_type);
+            """
+        )
+        for key, value in DEFAULT_SETTINGS.items():
+            conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES (?,?)", (key, value))
+        if conn.execute("SELECT COUNT(*) FROM grades").fetchone()[0] == 0:
+            conn.executemany(
+                "INSERT INTO grades(minimum,maximum,letter,remark,points) VALUES (?,?,?,?,?)",
+                GRADE_SEED,
+            )
+        existing = {
+            row[0].casefold()
+            for row in conn.execute("SELECT name FROM subjects WHERE level='Junior'")
+        }
+        for subject in JUNIOR_SUBJECTS:
+            if subject.casefold() not in existing:
+                conn.execute(
+                    "INSERT INTO subjects(level,name,credit,active) VALUES ('Junior',?,1,1)",
+                    (subject,),
+                )
+        existing = {
+            row[0].casefold()
+            for row in conn.execute("SELECT name FROM subjects WHERE level='Senior'")
+        }
+        for subject in SENIOR_SUBJECTS:
+            if subject.casefold() not in existing:
+                conn.execute(
+                    "INSERT INTO subjects(level,name,credit,active) VALUES ('Senior',?,1,1)",
+                    (subject,),
+                )
+
+
+def rows(sql: str, params: tuple = ()) -> list[sqlite3.Row]:
+    with connect() as conn:
+        return list(conn.execute(sql, params).fetchall())
+
+
+def one(sql: str, params: tuple = ()) -> sqlite3.Row | None:
+    with connect() as conn:
+        return conn.execute(sql, params).fetchone()
+
+
+def run(sql: str, params: tuple = ()) -> int:
+    with connect() as conn:
+        cur = conn.execute(sql, params)
+        return cur.lastrowid or cur.rowcount
+
+
+def setting(key: str, default: str = "") -> str:
+    row = one("SELECT value FROM settings WHERE key=?", (key,))
+    return row[0] if row else default
+
+
+def set_setting(key: str, value: str) -> None:
+    run(
+        "INSERT INTO settings(key,value) VALUES (?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (key, value),
+    )
+
+
+def get_or_create_report(student_id: int, session: str, term: str, report_type: str) -> int:
+    with connect() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO reports(student_id,session,term,report_type) VALUES (?,?,?,?)",
+            (student_id, session, term, report_type),
+        )
+        return int(
+            conn.execute(
+                "SELECT id FROM reports WHERE student_id=? AND session=? AND term=? AND report_type=?",
+                (student_id, session, term, report_type),
+            ).fetchone()[0]
+        )
+
+
+def upsert_score(report_id: int, subject_id: int, first, second, exam) -> None:
+    values = [first, second, exam]
+    if all(value is None for value in values):
+        run("DELETE FROM scores WHERE report_id=? AND subject_id=?", (report_id, subject_id))
+        return
+    run(
+        "INSERT INTO scores(report_id,subject_id,first_score,second_score,exam_score) VALUES (?,?,?,?,?) "
+        "ON CONFLICT(report_id,subject_id) DO UPDATE SET first_score=excluded.first_score, "
+        "second_score=excluded.second_score, exam_score=excluded.exam_score",
+        (report_id, subject_id, first, second, exam),
+    )

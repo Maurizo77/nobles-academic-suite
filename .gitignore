@@ -1,0 +1,9 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.streamlit/secrets.toml
+data/*.sqlite3
+data/*.db
+data/restore_check.sqlite3
+!data/.gitkeep

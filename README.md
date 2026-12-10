@@ -1,0 +1,45 @@
+# Nobles Academic Suite
+
+A local Python and Streamlit school records app for Nobles International School. It runs separately from the Sports Predictor and stores academic records in its own SQLite database.
+
+## Start on this laptop
+
+This folder is already configured to use the Streamlit environment in the parent `ai-work` folder. Double-click **`start_nobles_academic.bat`** to start the app in Microsoft Edge. It opens at `http://localhost:8519` and runs only on this laptop. Keep the app data in this folder when you back it up.
+
+To open the Python source in VS Code, open **`Nobles Academic Suite.code-workspace`** from this folder. The main screen code is `app.py`; database setup and subject/grade defaults are in `database.py`; the A4 print layout is in `reporting.py`.
+
+If you copy this folder to another computer, open a terminal in it and run:
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python -m streamlit run app.py --server.port 8519
+```
+
+The stop shortcut is **`stop_nobles_academic.bat`**. In VS Code, use **Terminal → Run Task → Run Nobles Academic Suite**.
+
+## App sections
+
+- **Classes & Students:** create Junior or Senior classes and arms, assign class teachers, add students manually or import a CSV. Rosters are alphabetized. Edit names, admission numbers, class details, and active status while keeping earlier scores linked.
+- **Subjects:** Junior and Senior lists are separate. Junior starts with 17 subjects and Senior starts with 23; each level supports up to 25 active subjects. Rename, add or archive subjects as needed. Renaming a subject keeps its historical marks attached.
+- **Score Entry:** enter and correct marks by class and subject. Term reports use CAT /30 plus Exams /70. Mid-term reports use Test 1 /50 plus Test 2 /50 and have no exam.
+- **Individual Report Sheets:** show the correct Junior or Senior heading, school identity, subject results and class statistics, grade keys, attendance, comments, skill ratings, principal signature and closing/resumption dates. The print preview is styled for one A4 portrait sheet; choose A4 in the browser print dialog.
+- **Academic History & CGPA:** keep report records by student, session and term. CGPA uses complete term subject results, subject credit units and the configurable five-point grade key; mid-term results are retained but excluded from CGPA.
+- **Settings & Backup:** edit school details and grade ranges, upload a scanned school logo and principal signature, and download or restore a local database backup.
+
+The supplied school logo has been extracted from the report PDF and is included at `assets/nobles_school_logo.png`; it is ready to appear on report sheets. Upload a higher-resolution logo from Settings at any time to replace it.
+
+## Junior subjects initially loaded
+
+Agricultural Science; Basic Science; Basic Technology; Business Studies; Christian Religious Studies; Creative and Cultural Arts; Digital Technology; English Language; French; History; Home Economics; Ibibio; Mathematics; Music; Physical and Health Education; Social Studies; Horticulture and Crop Production. You can correct a subject name directly in **Subjects**.
+
+## Senior subjects initially loaded
+
+Agricultural Science; Biology; Chemistry; Christian Religious Studies; Civic Education; Commerce; Computer Studies; Data Processing; Digital Technology; Economics; English Studies; Financial Accounting; Food and Nutrition; French; Further Mathematics; Geography; Government; Ibibio; Literature-in-English; Mathematics; Physics; Practical Biology; Technical Drawing.
+
+## Data and publishing
+
+The school database is `data/nobles_academic.sqlite3`. This file is intentionally excluded from Git because it may contain children’s names, scores and report comments. Use the Backup page regularly and keep a backup somewhere safe. The app does not upload student records to ChatGPT, the old report site, or a hosting provider.
+
+This local app is ready for school staff review on the laptop. To make it available as a multi-user workplace website, it will need secure staff sign-in and durable private database hosting; do not publish this local database or student records in a public GitHub repository.

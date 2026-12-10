@@ -1,0 +1,876 @@
+from __future__ import annotations
+
+import base64
+import io
+import json
+import sqlite3
+from datetime import date
+from pathlib import Path
+
+import pandas as pd
+import streamlit as st
+import streamlit.components.v1 as components
+
+import database as db
+from reporting import render_report
+
+
+APP_TITLE = "Nobles Academic Suite"
+DEFAULT_SESSION = "2026/2027"
+TERMS = ["First Term", "Second Term", "Third Term"]
+REPORT_TYPES = ["Term Report", "Mid-term Report"]
+AFFECTIVE_TRAITS = [
+    "Attendance in Class", "Initiative", "Honesty", "Organisational Ability", "Neatness",
+    "Politeness", "Spirit of Cooperation", "Perseverance", "Sociability",
+    "Sense of Responsibility", "Self Control", "Punctuality", "Leadership Role",
+    "Obedience", "Creativity",
+]
+PSYCHOMOTOR_TRAITS = [
+    "Indoor Games", "Outdoor Games", "Handling of Tools", "Handwriting",
+    "Communication Skills", "Painting and Drawing", "Entertainment Skills",
+]
+
+db.init_db()
+st.set_page_config(page_title=APP_TITLE, page_icon="🎓", layout="wide", initial_sidebar_state="expanded")
+
+st.markdown(
+    """
+    <style>
+    .stApp {
+        background: #f7f8fb;
+        color: #26364a;
+        color-scheme: light !important;
+        --text-color: #26364a !important;
+        --background-color: #f7f8fb !important;
+        --secondary-background-color: #ffffff !important;
+        --primary-color: #c92f7a !important;
+    }
+    [data-testid="stMain"] [data-testid="stMetricLabel"],
+    [data-testid="stMain"] [data-testid="stMetricValue"],
+    [data-testid="stMain"] [data-testid="stWidgetLabel"] p {
+        color: #26364a !important;
+    }
+    [data-testid="stSidebar"] { background: linear-gradient(180deg,#17232d,#22323d); }
+    [data-testid="stSidebar"] * { color:#f7eaf1; }
+    [data-testid="stSidebar"] [data-testid="stWidgetLabel"] p { color:#f7eaf1; }
+    h1,h2,h3 { color:#213957; }
+    .hero { border-radius:16px; padding:20px 24px; color:white; background:linear-gradient(110deg,#a6276c,#d6408c); margin-bottom:16px; }
+    .hero h1 { color:white; margin:0; } .hero p { margin:5px 0 0; opacity:.92; }
+    .mini-card { border:1px solid #e4e8ef; border-radius:14px; background:white; padding:14px 16px; min-height:88px; }
+    .muted { color:#718096; }
+    div[data-testid="stMetric"] { background:white; border:1px solid #e6e8ee; padding:12px 16px; border-radius:14px; }
+    .stButton button[kind="primary"] { background:#c92f7a; border-color:#c92f7a; }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+
+def as_dict(row):
+    return dict(row) if row is not None else {}
+
+
+def active_classes(level=None):
+    sql = "SELECT * FROM classes WHERE active=1"
+    params = ()
+    if level:
+        sql += " AND level=?"
+        params = (level,)
+    return [dict(row) for row in db.rows(sql + " ORDER BY level,class_name,arm", params)]
+
+
+def class_label(item):
+    arm = f" {item['arm']}" if item.get("arm") else ""
+    return f"{item['class_name']}{arm} · {item['level']}"
+
+
+def select_class(label="Class and arm", level=None, key="class_select", include_inactive=False):
+    if include_inactive:
+        sql = "SELECT * FROM classes"
+        params = ()
+        if level:
+            sql += " WHERE level=?"
+            params = (level,)
+        choices = [dict(row) for row in db.rows(sql + " ORDER BY level,class_name,arm", params)]
+    else:
+        choices = active_classes(level)
+    if not choices:
+        st.info("Create a class and arm first in **Classes & Students**.")
+        return None
+    ids = [item["id"] for item in choices]
+    return st.selectbox(label, ids, format_func=lambda value: class_label(next(x for x in choices if x["id"] == value)), key=key)
+
+
+def students_for_class(class_id, active_only=False):
+    sql = "SELECT * FROM students WHERE class_id=?"
+    if active_only:
+        sql += " AND active=1"
+    sql += " ORDER BY name COLLATE NOCASE, admission_no COLLATE NOCASE"
+    return [dict(row) for row in db.rows(sql, (class_id,))]
+
+
+def subjects_for_level(level, active_only=True):
+    sql = "SELECT * FROM subjects WHERE level=?"
+    if active_only:
+        sql += " AND active=1"
+    sql += " ORDER BY name COLLATE NOCASE"
+    return [dict(row) for row in db.rows(sql, (level,))]
+
+
+def render_context(prefix):
+    sessions = [row[0] for row in db.rows("SELECT DISTINCT session FROM reports ORDER BY session DESC")]
+    if DEFAULT_SESSION not in sessions:
+        sessions.insert(0, DEFAULT_SESSION)
+    if not sessions:
+        sessions = [DEFAULT_SESSION]
+    first_col, second_col, third_col = st.columns([1.1, 1, 1.2])
+    with first_col:
+        session = st.selectbox("Academic session", sessions, key=f"{prefix}_session")
+    with second_col:
+        term = st.selectbox("Term", TERMS, key=f"{prefix}_term")
+    with third_col:
+        report_type = st.selectbox("Report type", REPORT_TYPES, key=f"{prefix}_type")
+    return session, term, report_type
+
+
+def grade_rows():
+    return [dict(row) for row in db.rows("SELECT * FROM grades ORDER BY minimum DESC")]
+
+
+def grade_for(value, grades=None):
+    if value is None or pd.isna(value):
+        return {"letter": "", "remark": "", "points": None}
+    grades = grades if grades is not None else grade_rows()
+    for item in grades:
+        if float(item["minimum"]) <= float(value) <= float(item["maximum"]):
+            return item
+    return {"letter": "", "remark": "", "points": None}
+
+
+def number_text(value):
+    if value is None or pd.isna(value):
+        return ""
+    number = float(value)
+    return str(int(number)) if number.is_integer() else f"{number:.1f}"
+
+
+def as_float(value):
+    if value is None or pd.isna(value) or str(value).strip() == "":
+        return None
+    return float(value)
+
+
+def report_score(score, report_type):
+    if score is None:
+        return None
+    if report_type == "Mid-term Report":
+        parts = [score.get("first_score"), score.get("second_score")]
+    else:
+        parts = [score.get("first_score"), score.get("exam_score")]
+    if all(part is None for part in parts):
+        return None
+    return sum(float(part or 0) for part in parts)
+
+
+def add_admission_no(class_id):
+    count = db.one("SELECT COUNT(*) FROM students WHERE class_id=?", (class_id,))[0]
+    return f"NIS-{int(class_id):02d}-{int(count)+1:04d}"
+
+
+def image_uri(setting_key):
+    encoded = db.setting(setting_key)
+    mime = db.setting(setting_key + "_mime", "image/png")
+    if not encoded and setting_key == "logo_image":
+        logo_path = Path(__file__).parent / "assets" / "nobles_school_logo.png"
+        if logo_path.exists():
+            encoded = base64.b64encode(logo_path.read_bytes()).decode("ascii")
+            mime = "image/png"
+    if not encoded:
+        return None
+    return f"data:{mime};base64,{encoded}"
+
+
+def get_school_settings():
+    keys = list(db.DEFAULT_SETTINGS) + ["logo_image", "logo_image_mime", "principal_signature", "principal_signature_mime"]
+    return {key: db.setting(key, db.DEFAULT_SETTINGS.get(key, "")) for key in keys}
+
+
+def dashboard():
+    school = db.setting("school_name", APP_TITLE)
+    st.markdown(f'<div class="hero"><h1>🎓 {APP_TITLE}</h1><p>{school} · Academic records, scoring and term reports</p></div>', unsafe_allow_html=True)
+    counts = [
+        ("Active students", db.one("SELECT COUNT(*) FROM students WHERE active=1")[0]),
+        ("Classes and arms", db.one("SELECT COUNT(*) FROM classes WHERE active=1")[0]),
+        ("Junior subjects", db.one("SELECT COUNT(*) FROM subjects WHERE level='Junior' AND active=1")[0]),
+        ("Senior subjects", db.one("SELECT COUNT(*) FROM subjects WHERE level='Senior' AND active=1")[0]),
+    ]
+    cols = st.columns(4)
+    for col, (label, value) in zip(cols, counts):
+        col.metric(label, value)
+    st.subheader("Start here")
+    guide = st.columns(3)
+    guide[0].markdown("**1 · Set up classes**\n\nCreate each class and arm, then add its class teacher and student roster.")
+    guide[1].markdown("**2 · Add subjects and marks**\n\nJunior and senior subjects are preloaded. Adjust either list, then record marks by class and subject.")
+    guide[2].markdown("**3 · Review and print**\n\nOpen an individual report sheet, check scores and comments, then print it on A4 or save as PDF.")
+    st.subheader("Recent academic records")
+    recent = db.rows(
+        "SELECT st.name,cl.class_name,cl.arm,r.session,r.term,r.report_type "
+        "FROM reports r JOIN students st ON st.id=r.student_id JOIN classes cl ON cl.id=st.class_id "
+        "ORDER BY r.id DESC LIMIT 8"
+    )
+    if recent:
+        frame = pd.DataFrame([dict(row) for row in recent]).rename(columns={
+            "name": "Student", "class_name": "Class", "arm": "Arm", "session": "Session", "term": "Term", "report_type": "Report"
+        })
+        st.dataframe(frame, hide_index=True, use_container_width=True)
+    else:
+        st.caption("No scores have been entered yet. Create a class, add students and subjects, then begin score entry.")
+
+
+def classes_students_page():
+    st.title("Classes & Students")
+    tabs = st.tabs(["Classes and arms", "Student roster", "Import / Export"])
+    with tabs[0]:
+        st.subheader("Add a class and arm")
+        with st.form("add_class_form", clear_on_submit=True):
+            a, b, c = st.columns(3)
+            level = a.selectbox("Education level", ["Junior", "Senior"])
+            class_name = b.text_input("Class name", placeholder="JSS 1 or SSS 1")
+            arm = c.text_input("Class arm", placeholder="STAR, OPAL, A, B…")
+            teacher = st.text_input("Class teacher")
+            add = st.form_submit_button("Add class", type="primary")
+        if add:
+            if not class_name.strip():
+                st.error("Enter a class name.")
+            else:
+                try:
+                    db.run("INSERT INTO classes(level,class_name,arm,class_teacher) VALUES (?,?,?,?)",
+                           (level, class_name.strip(), arm.strip(), teacher.strip()))
+                    st.success(f"Added {class_name.strip()} {arm.strip()}.")
+                    st.rerun()
+                except sqlite3.IntegrityError:
+                    st.error("That class and arm already exists at this level. Edit the existing row below instead.")
+        classes = [dict(row) for row in db.rows("SELECT * FROM classes ORDER BY level,class_name,arm")]
+        if classes:
+            st.subheader("Edit existing class details")
+            frame = pd.DataFrame(classes)[["id", "level", "class_name", "arm", "class_teacher", "active"]]
+            edited = st.data_editor(
+                frame, hide_index=True, use_container_width=True, key="classes_editor",
+                column_config={"id": None, "level": st.column_config.SelectboxColumn("Level", options=["Junior", "Senior"]),
+                               "active": st.column_config.CheckboxColumn("Active")},
+                disabled=["id"],
+            )
+            if st.button("Save class changes", type="primary"):
+                try:
+                    for _, row in edited.iterrows():
+                        if not str(row["class_name"]).strip():
+                            raise ValueError("Every class must have a name.")
+                        db.run("UPDATE classes SET level=?,class_name=?,arm=?,class_teacher=?,active=? WHERE id=?",
+                               (str(row["level"]), str(row["class_name"]).strip(), str(row["arm"] or "").strip(),
+                                str(row["class_teacher"] or "").strip(), int(bool(row["active"])), int(row["id"])))
+                    st.success("Class details saved. Student records remain linked to their class.")
+                    st.rerun()
+                except (sqlite3.IntegrityError, ValueError) as err:
+                    st.error(f"Could not save class changes: {err}")
+
+    with tabs[1]:
+        st.subheader("Add or correct a student")
+        class_id = select_class(key="students_class")
+        if class_id is not None:
+            selected_class = next(item for item in active_classes() if item["id"] == class_id)
+            with st.form("add_student_form", clear_on_submit=True):
+                c1, c2, c3 = st.columns([1, 2, 1])
+                admission = c1.text_input("Admission number", placeholder="Optional")
+                name = c2.text_input("Full name")
+                sex = c3.selectbox("Sex", ["", "Female", "Male"])
+                add_student = st.form_submit_button("Add student", type="primary")
+            if add_student:
+                if not name.strip():
+                    st.error("Enter the student's full name.")
+                else:
+                    admission_no = admission.strip() or add_admission_no(class_id)
+                    try:
+                        db.run("INSERT INTO students(class_id,admission_no,name,sex) VALUES (?,?,?,?)",
+                               (class_id, admission_no, name.strip(), sex))
+                        st.success(f"Added {name.strip()} to {class_label(selected_class)}.")
+                        st.rerun()
+                    except sqlite3.IntegrityError:
+                        st.error("That admission number already exists in this class.")
+            roster = students_for_class(class_id)
+            st.caption(f"{len(roster)} student(s). Names are shown alphabetically. Use Active to archive a student without removing their history.")
+            frame = pd.DataFrame(roster, columns=["id", "class_id", "admission_no", "name", "sex", "active"])
+            if frame.empty:
+                frame = pd.DataFrame(columns=["id", "class_id", "admission_no", "name", "sex", "active"])
+            else:
+                frame = frame[["id", "admission_no", "name", "sex", "active"]]
+            edited = st.data_editor(
+                frame, hide_index=True, use_container_width=True, num_rows="dynamic",
+                key=f"roster_editor_{class_id}",
+                column_config={"id": None, "admission_no": st.column_config.TextColumn("Admission No."),
+                               "name": st.column_config.TextColumn("Full name", required=True),
+                               "sex": st.column_config.SelectboxColumn("Sex", options=["", "Female", "Male"]),
+                               "active": st.column_config.CheckboxColumn("Active", default=True)},
+                disabled=["id"],
+            )
+            if st.button("Save roster changes", type="primary", key=f"save_roster_{class_id}"):
+                try:
+                    seen = set()
+                    for _, row in edited.iterrows():
+                        full_name = "" if pd.isna(row.get("name")) else str(row.get("name", "")).strip()
+                        if not full_name:
+                            continue
+                        adm = "" if pd.isna(row.get("admission_no")) else str(row.get("admission_no", "")).strip()
+                        sid = None if pd.isna(row.get("id")) else int(row["id"])
+                        if not adm:
+                            adm = add_admission_no(class_id) if sid is None else f"NIS-{class_id:02d}-{sid:04d}"
+                        duplicate_key = adm.casefold()
+                        if duplicate_key in seen:
+                            raise ValueError(f"Duplicate admission number: {adm}")
+                        seen.add(duplicate_key)
+                        gender = "" if pd.isna(row.get("sex")) else str(row.get("sex", ""))
+                        is_active = int(bool(row.get("active", True)))
+                        if sid is None:
+                            db.run("INSERT INTO students(class_id,admission_no,name,sex,active) VALUES (?,?,?,?,?)",
+                                   (class_id, adm, full_name, gender, is_active))
+                        else:
+                            db.run("UPDATE students SET admission_no=?,name=?,sex=?,active=? WHERE id=? AND class_id=?",
+                                   (adm, full_name, gender, is_active, sid, class_id))
+                    st.success("Roster saved. Student names stay alphabetically sorted, and earlier scores remain attached to each student.")
+                    st.rerun()
+                except (sqlite3.IntegrityError, ValueError) as err:
+                    st.error(f"Could not save this roster: {err}")
+
+    with tabs[2]:
+        st.subheader("Import a roster from CSV")
+        st.write("Required columns: **Full Name, Level, Class**. Optional columns: **Admission No, Sex, Arm, Class Teacher**. A class arm is created if needed.")
+        template = pd.DataFrame([{"Admission No": "NIS-001", "Full Name": "Ada Example", "Sex": "Female", "Level": "Junior", "Class": "JSS 1", "Arm": "STAR", "Class Teacher": "Teacher Name"}])
+        st.download_button("Download CSV template", template.to_csv(index=False).encode("utf-8-sig"), "nobles_roster_template.csv", "text/csv")
+        uploaded = st.file_uploader("Choose student roster CSV", type=["csv"], key="roster_upload")
+        if uploaded:
+            try:
+                import_frame = pd.read_csv(uploaded).fillna("")
+                st.dataframe(import_frame.head(20), hide_index=True, use_container_width=True)
+                if st.button("Import roster", type="primary"):
+                    columns = {str(column).strip().casefold(): column for column in import_frame.columns}
+                    def find_col(*names):
+                        for wanted in names:
+                            if wanted.casefold() in columns:
+                                return columns[wanted.casefold()]
+                        return None
+                    name_col = find_col("full name", "name", "student name")
+                    class_col = find_col("class", "class name")
+                    level_col = find_col("level", "education level")
+                    if not name_col or not class_col or not level_col:
+                        st.error("The CSV needs Full Name, Class and Level columns.")
+                    else:
+                        arm_col, teacher_col = find_col("arm", "class arm"), find_col("class teacher", "teacher")
+                        adm_col, sex_col = find_col("admission no", "admission number", "student id"), find_col("sex", "gender")
+                        added = 0
+                        with db.connect() as conn:
+                            for _, row in import_frame.iterrows():
+                                student_name = str(row[name_col]).strip()
+                                class_name = str(row[class_col]).strip()
+                                level_text = str(row[level_col]).strip().casefold()
+                                level_value = "Senior" if level_text.startswith(("sen", "ss")) else "Junior"
+                                arm_value = str(row[arm_col]).strip() if arm_col else ""
+                                teacher_value = str(row[teacher_col]).strip() if teacher_col else ""
+                                if not student_name or not class_name:
+                                    continue
+                                conn.execute("INSERT OR IGNORE INTO classes(level,class_name,arm,class_teacher) VALUES (?,?,?,?)",
+                                             (level_value, class_name, arm_value, teacher_value))
+                                class_row = conn.execute("SELECT id FROM classes WHERE level=? AND lower(class_name)=lower(?) AND lower(arm)=lower(?)",
+                                                         (level_value, class_name, arm_value)).fetchone()
+                                admission_value = str(row[adm_col]).strip() if adm_col else ""
+                                if not admission_value:
+                                    suffix = conn.execute("SELECT COUNT(*)+1 FROM students WHERE class_id=?", (class_row[0],)).fetchone()[0]
+                                    admission_value = f"NIS-{int(class_row[0]):02d}-{int(suffix):04d}"
+                                cur = conn.execute("INSERT OR IGNORE INTO students(class_id,admission_no,name,sex) VALUES (?,?,?,?)",
+                                                   (class_row[0], admission_value, student_name, str(row[sex_col]).strip() if sex_col else ""))
+                                added += cur.rowcount
+                        st.success(f"Import complete: {added} new student(s) added. Existing admission numbers were left unchanged.")
+                        st.rerun()
+            except Exception as err:
+                st.error(f"Could not read this CSV: {err}")
+        st.divider()
+        if st.button("Prepare whole-school roster export"):
+            roster = db.rows("SELECT st.admission_no,st.name,st.sex,cl.level,cl.class_name,cl.arm,cl.class_teacher,st.active FROM students st JOIN classes cl ON cl.id=st.class_id ORDER BY cl.level,cl.class_name,cl.arm,st.name COLLATE NOCASE")
+            if roster:
+                st.download_button("Download roster CSV", pd.DataFrame([dict(r) for r in roster]).to_csv(index=False).encode("utf-8-sig"), "nobles_whole_school_roster.csv", "text/csv")
+            else:
+                st.info("There are no students to export yet.")
+
+
+def subjects_page():
+    st.title("Subjects")
+    level = st.radio("Subject list", ["Junior", "Senior"], horizontal=True, key="subjects_level")
+    subjects = subjects_for_level(level, active_only=False)
+    active_count = sum(bool(item["active"]) for item in subjects)
+    st.caption(f"{active_count}/25 active subjects. Subject name edits keep existing marks linked to the same subject record.")
+    if level == "Senior" and not subjects:
+        st.info("The Senior list is ready with 23 subjects. Junior and Senior lists are kept separate, and each level can have up to 25 active subjects.")
+    frame = pd.DataFrame(subjects, columns=["id", "level", "name", "credit", "active"])
+    if frame.empty:
+        frame = pd.DataFrame(columns=["id", "name", "credit", "active"])
+    else:
+        frame = frame[["id", "name", "credit", "active"]]
+    edited = st.data_editor(
+        frame, hide_index=True, use_container_width=True, num_rows="dynamic", key=f"subjects_editor_{level}",
+        column_config={"id": None, "name": st.column_config.TextColumn("Subject", required=True),
+                       "credit": st.column_config.NumberColumn("Credit units", min_value=0.25, max_value=20.0, step=0.25, format="%.2f"),
+                       "active": st.column_config.CheckboxColumn("Active", default=True)},
+        disabled=["id"],
+    )
+    if st.button("Save subject changes", type="primary", key=f"save_subjects_{level}"):
+        try:
+            names = set()
+            active_total = 0
+            for _, row in edited.iterrows():
+                name = "" if pd.isna(row.get("name")) else str(row.get("name", "")).strip()
+                if not name:
+                    continue
+                is_active = bool(row.get("active", True))
+                if is_active:
+                    active_total += 1
+                key = name.casefold()
+                if key in names:
+                    raise ValueError(f"Duplicate subject name: {name}")
+                names.add(key)
+            if active_total > 25:
+                raise ValueError("A level can have up to 25 active subjects. Archive an unused subject to make room.")
+            for _, row in edited.iterrows():
+                name = "" if pd.isna(row.get("name")) else str(row.get("name", "")).strip()
+                if not name:
+                    continue
+                sid = None if pd.isna(row.get("id")) else int(row["id"])
+                credit = as_float(row.get("credit")) or 1.0
+                is_active = int(bool(row.get("active", True)))
+                if sid is None:
+                    db.run("INSERT INTO subjects(level,name,credit,active) VALUES (?,?,?,?)", (level, name, credit, is_active))
+                else:
+                    db.run("UPDATE subjects SET name=?,credit=?,active=? WHERE id=? AND level=?", (name, credit, is_active, sid, level))
+            st.success("Subject list saved.")
+            st.rerun()
+        except (sqlite3.IntegrityError, ValueError) as err:
+            st.error(f"Could not save subjects: {err}")
+    if level == "Junior":
+        with st.expander("Junior subject list currently loaded"):
+            st.write(", ".join(item["name"] for item in subjects if item["active"]))
+
+
+def score_entry_page():
+    st.title("Score Entry")
+    session, term, report_type = render_context("score")
+    class_id = select_class(key="scores_class")
+    if class_id is None:
+        return
+    cls = as_dict(db.one("SELECT * FROM classes WHERE id=?", (class_id,)))
+    students = students_for_class(class_id, active_only=True)
+    subjects = subjects_for_level(cls["level"])
+    if not students:
+        st.warning("Add active students to this class before entering scores.")
+        return
+    if not subjects:
+        st.warning(f"Add {cls['level'].lower()} subjects before entering scores.")
+        return
+    subject_id = st.selectbox("Subject", [item["id"] for item in subjects],
+                              format_func=lambda sid: next(item["name"] for item in subjects if item["id"] == sid),
+                              key="scores_subject")
+    subject = next(item for item in subjects if item["id"] == subject_id)
+    first_label, first_max, second_label, second_max = ("Test 1", 50, "Test 2", 50) if report_type == "Mid-term Report" else ("CAT", 30, "Exams", 70)
+    st.caption(f"{class_label(cls)} · {subject['name']} · {session} · {term} · {report_type}")
+    st.info(f"{first_label} is out of {first_max}; {second_label} is out of {second_max}. Combined score is out of 100.")
+    grades = grade_rows()
+    score_by_student = {}
+    for row in db.rows(
+        "SELECT st.id student_id,sc.first_score,sc.second_score,sc.exam_score FROM students st "
+        "JOIN reports r ON r.student_id=st.id JOIN scores sc ON sc.report_id=r.id "
+        "WHERE st.class_id=? AND sc.subject_id=? AND r.session=? AND r.term=? AND r.report_type=?",
+        (class_id, subject_id, session, term, report_type),
+    ):
+        score_by_student[int(row["student_id"])] = dict(row)
+    rows = []
+    for student in students:
+        old = score_by_student.get(student["id"], {})
+        if report_type == "Mid-term Report":
+            first, second = old.get("first_score"), old.get("second_score")
+        else:
+            first, second = old.get("first_score"), old.get("exam_score")
+        total = (float(first or 0) + float(second or 0)) if first is not None or second is not None else None
+        letter = grade_for(total, grades)["letter"] if total is not None else ""
+        rows.append({"_student_id": student["id"], "Admission No.": student["admission_no"], "Student Name": student["name"],
+                     first_label: first, second_label: second, "Total /100": total, "Grade": letter})
+    frame = pd.DataFrame(rows)
+    with st.form("score_entry_form"):
+        edited = st.data_editor(
+            frame, hide_index=True, use_container_width=True, height=min(660, 44 + 36 * max(len(frame), 1)),
+            key=f"score_grid_{class_id}_{subject_id}_{report_type}_{term}_{session}",
+            column_config={
+                "_student_id": None,
+                "Admission No.": st.column_config.TextColumn(disabled=True),
+                "Student Name": st.column_config.TextColumn(disabled=True),
+                first_label: st.column_config.NumberColumn(first_label, min_value=0, max_value=first_max, step=0.5, format="%.1f"),
+                second_label: st.column_config.NumberColumn(second_label, min_value=0, max_value=second_max, step=0.5, format="%.1f"),
+                "Total /100": st.column_config.NumberColumn("Total /100", disabled=True, format="%.1f"),
+                "Grade": st.column_config.TextColumn("Grade", disabled=True),
+            },
+            disabled=["_student_id", "Admission No.", "Student Name", "Total /100", "Grade"],
+        )
+        save = st.form_submit_button("Save scores", type="primary")
+    if save:
+        invalid = []
+        values = []
+        for _, row in edited.iterrows():
+            first = as_float(row.get(first_label))
+            second = as_float(row.get(second_label))
+            if first is not None and not 0 <= first <= first_max:
+                invalid.append(f"{row['Student Name']}: {first_label} must be 0–{first_max}.")
+            if second is not None and not 0 <= second <= second_max:
+                invalid.append(f"{row['Student Name']}: {second_label} must be 0–{second_max}.")
+            values.append((int(row["_student_id"]), first, second))
+        if invalid:
+            st.error("Please correct these values: " + " ".join(invalid[:5]))
+        else:
+            for student_id, first, second in values:
+                report_id = db.get_or_create_report(student_id, session, term, report_type)
+                exam = None if report_type == "Mid-term Report" else second
+                second_test = second if report_type == "Mid-term Report" else None
+                db.upsert_score(report_id, subject_id, first, second_test, exam)
+            st.success(f"Saved {len(values)} score row(s). You can edit them and save again if you spot a typing mistake.")
+            st.rerun()
+    entered = sum(1 for item in rows if item["Total /100"] is not None and not pd.isna(item["Total /100"]))
+    st.caption(f"{entered} of {len(students)} students have a score saved for this subject and report period.")
+
+
+def report_data(student_id, session, term, report_type):
+    student = db.one(
+        "SELECT st.*,cl.level,cl.class_name,cl.arm,cl.class_teacher FROM students st JOIN classes cl ON cl.id=st.class_id WHERE st.id=?",
+        (student_id,),
+    )
+    student = as_dict(student)
+    report_row = db.one("SELECT * FROM reports WHERE student_id=? AND session=? AND term=? AND report_type=?",
+                        (student_id, session, term, report_type))
+    report = as_dict(report_row)
+    report_id = report.get("id")
+    scores = {}
+    if report_id:
+        scores = {int(row["subject_id"]): dict(row) for row in db.rows("SELECT * FROM scores WHERE report_id=?", (report_id,))}
+    subjects = subjects_for_level(student["level"])
+    roster = students_for_class(student["class_id"], active_only=True)
+    peer_scores = {}
+    if roster:
+        peer_ids = [item["id"] for item in roster]
+        marks = db.rows(
+            "SELECT st.id student_id,sc.subject_id,sc.first_score,sc.second_score,sc.exam_score FROM students st "
+            "JOIN reports r ON r.student_id=st.id JOIN scores sc ON sc.report_id=r.id "
+            "WHERE st.class_id=? AND st.active=1 AND r.session=? AND r.term=? AND r.report_type=?",
+            (student["class_id"], session, term, report_type),
+        )
+        for mark in marks:
+            peer_scores.setdefault(int(mark["subject_id"]), {})[int(mark["student_id"])] = report_score(dict(mark), report_type)
+    grade_list = grade_rows()
+    result_rows = []
+    values = []
+    missing = 0
+    for subject in subjects:
+        score = scores.get(subject["id"])
+        total = report_score(score, report_type)
+        if total is None:
+            missing += 1
+        else:
+            values.append(total)
+        peers = [value for value in peer_scores.get(subject["id"], {}).values() if value is not None]
+        ranked = sorted(peers, reverse=True)
+        position = ""
+        if total is not None and student_id in peer_scores.get(subject["id"], {}):
+            position_num = 1 + sum(value > total for value in peers)
+            suffix = "th" if 10 <= position_num % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(position_num % 10, "th")
+            position = f"{position_num}{suffix}"
+        band = grade_for(total, grade_list)
+        first = score.get("first_score") if score else None
+        if report_type == "Mid-term Report":
+            second = score.get("second_score") if score else None
+        else:
+            second = score.get("exam_score") if score else None
+        result_rows.append({
+            "subject_id": subject["id"], "subject": subject["name"], "first": number_text(first) or "—",
+            "second": number_text(second) or "—", "total": number_text(total) or "—",
+            "class_average": number_text(sum(peers) / len(peers)) if peers else "—",
+            "highest": number_text(max(peers)) if peers else "—", "lowest": number_text(min(peers)) if peers else "—",
+            "position": position or "—", "grade": band["letter"] or "—", "remark": band["remark"] or "—",
+            "raw_total": total,
+        })
+    class_marks = [mark for marks in peer_scores.values() for mark in marks.values() if mark is not None]
+    class_average = sum(class_marks) / len(class_marks) if class_marks else None
+    total_score = sum(values) if values else 0
+    average = sum(values) / len(values) if values else None
+    if report_id:
+        ratings = {row["domain"]: {} for row in db.rows("SELECT DISTINCT domain FROM ratings WHERE report_id=?", (report_id,))}
+        for rating in db.rows("SELECT domain,trait,rating FROM ratings WHERE report_id=?", (report_id,)):
+            ratings.setdefault(rating["domain"], {})[rating["trait"]] = rating["rating"]
+    else:
+        ratings = {}
+    settings = get_school_settings()
+    class_info = db.one("SELECT * FROM classes WHERE id=?", (student["class_id"],))
+    student["class_teacher"] = dict(class_info)["class_teacher"] if class_info else ""
+    return {
+        "student": student, "report": report, "report_id": report_id, "subjects": subjects,
+        "score_rows": result_rows, "total_score": number_text(total_score), "maximum_score": len(subjects) * 100,
+        "student_average": number_text(average) if average is not None else "—",
+        "class_average": number_text(class_average) if class_average is not None else "—",
+        "missing_subjects": missing, "ratings": ratings, "school": settings, "grade_keys": grade_list,
+    }
+
+
+def report_sheets_page():
+    st.title("Individual Report Sheets")
+    session, term, report_type = render_context("report")
+    class_id = select_class(key="report_class")
+    if class_id is None:
+        return
+    roster = students_for_class(class_id)
+    if not roster:
+        st.info("Add a student to this class first.")
+        return
+    student_id = st.selectbox("Student", [item["id"] for item in roster],
+                              format_func=lambda sid: next(f"{item['name']} · {item['admission_no']}" for item in roster if item["id"] == sid),
+                              key=f"report_student_{class_id}")
+    data = report_data(student_id, session, term, report_type)
+    if data["missing_subjects"]:
+        st.warning(f"{data['missing_subjects']} of {len(data['subjects'])} active subject scores are blank for this report. Check completeness before printing.")
+
+    with st.expander("Edit comments, attendance, dates and promotion", expanded=False):
+        current = data["report"]
+        with st.form(f"report_details_{student_id}_{session}_{term}_{report_type}"):
+            c1, c2 = st.columns(2)
+            present = c1.number_input("Days present", min_value=0, step=1, value=int(current.get("days_present") or 0))
+            opened = c2.number_input("School days open", min_value=0, step=1, value=int(current.get("days_open") or 0))
+            closing = st.text_input("Closing date", value=current.get("closing_date", ""), placeholder="e.g. 12 December 2026")
+            resumption = st.text_input("Resumption date", value=current.get("resumption_date", ""), placeholder="e.g. 11 January 2027")
+            promotion = st.text_input("Promotion / status", value=current.get("promotion_status", ""), placeholder="e.g. Pass")
+            teacher_comment = st.text_area("Class teacher comment", value=current.get("class_teacher_comment", ""), height=80)
+            manager_comment = st.text_area("Academic manager comment", value=current.get("academic_manager_comment", ""), height=80)
+            save_details = st.form_submit_button("Save report details", type="primary")
+        if save_details:
+            rid = data["report_id"] or db.get_or_create_report(student_id, session, term, report_type)
+            db.run("UPDATE reports SET days_present=?,days_open=?,closing_date=?,resumption_date=?,promotion_status=?,class_teacher_comment=?,academic_manager_comment=? WHERE id=?",
+                   (present, opened, closing.strip(), resumption.strip(), promotion.strip(), teacher_comment.strip(), manager_comment.strip(), rid))
+            st.success("Report details saved.")
+            st.rerun()
+
+        st.markdown("#### Affective and psychomotor ratings")
+        rating_rows = []
+        for domain, traits in (("Affective", AFFECTIVE_TRAITS), ("Psychomotor", PSYCHOMOTOR_TRAITS)):
+            stored = data["ratings"].get(domain, {})
+            for trait in traits:
+                rating_rows.append({"Domain": domain, "Trait": trait, "Rating (1–5)": stored.get(trait)})
+        rating_frame = pd.DataFrame(rating_rows)
+        with st.form(f"ratings_{student_id}_{session}_{term}_{report_type}"):
+            edited_ratings = st.data_editor(rating_frame, hide_index=True, use_container_width=True,
+                                            key=f"rating_grid_{student_id}_{session}_{term}_{report_type}",
+                                            disabled=["Domain", "Trait"],
+                                            column_config={"Rating (1–5)": st.column_config.NumberColumn("Rating (1–5)", min_value=1, max_value=5, step=1)})
+            save_ratings = st.form_submit_button("Save ratings")
+        if save_ratings:
+            rid = data["report_id"] or db.get_or_create_report(student_id, session, term, report_type)
+            with db.connect() as conn:
+                for _, row in edited_ratings.iterrows():
+                    rating = None if pd.isna(row["Rating (1–5)"]) else int(row["Rating (1–5)"])
+                    conn.execute("INSERT INTO ratings(report_id,domain,trait,rating) VALUES (?,?,?,?) ON CONFLICT(report_id,domain,trait) DO UPDATE SET rating=excluded.rating",
+                                 (rid, row["Domain"], row["Trait"], rating))
+            st.success("Ratings saved.")
+            st.rerun()
+
+    st.markdown("#### Print preview")
+    st.caption("Use **Print / Save as PDF** inside the sheet and choose A4 paper in the print dialog.")
+    payload = {
+        "school": data["school"], "student": data["student"], "details": {**data["report"], "session": session, "term": term},
+        "report_type": report_type, "score_rows": data["score_rows"], "total_score": data["total_score"],
+        "maximum_score": data["maximum_score"], "student_average": data["student_average"],
+        "class_average": data["class_average"], "missing_subjects": data["missing_subjects"],
+        "grade_keys": data["grade_keys"],
+        "ratings": {domain: [(trait, values.get(trait)) for trait in traits]
+                    for domain, traits in (("Affective", AFFECTIVE_TRAITS), ("Psychomotor", PSYCHOMOTOR_TRAITS))
+                    for values in [data["ratings"].get(domain, {})]},
+        "logo_uri": image_uri("logo_image"), "signature_uri": image_uri("principal_signature"),
+    }
+    components.html(render_report(payload), height=1210, scrolling=True)
+
+
+def academic_history_page():
+    st.title("Academic History & CGPA")
+    st.caption("CGPA uses saved Term Reports only. Mid-term tests are excluded. Subject credit units and the report grade scale are applied to each recorded term subject.")
+    class_id = select_class(key="history_class", include_inactive=True)
+    if class_id is None:
+        return
+    roster = students_for_class(class_id)
+    if not roster:
+        st.info("There are no students on this roster yet.")
+        return
+    student_id = st.selectbox("Student", [item["id"] for item in roster], format_func=lambda sid: next(item["name"] for item in roster if item["id"] == sid), key="history_student")
+    marks = db.rows(
+        "SELECT r.session,r.term,r.report_type,sub.name subject,sub.credit,sc.first_score,sc.exam_score,sc.second_score "
+        "FROM reports r JOIN scores sc ON sc.report_id=r.id JOIN subjects sub ON sub.id=sc.subject_id "
+        "WHERE r.student_id=? ORDER BY r.session,r.term,sub.name COLLATE NOCASE", (student_id,)
+    )
+    term_marks = []
+    grades = grade_rows()
+    for mark in marks:
+        item = dict(mark)
+        if item["report_type"] != "Term Report":
+            continue
+        if item["first_score"] is None or item["exam_score"] is None:
+            continue
+        total = float(item["first_score"]) + float(item["exam_score"])
+        band = grade_for(total, grades)
+        term_marks.append({"Session": item["session"], "Term": item["term"], "Subject": item["subject"],
+                           "Score /100": total, "Grade": band["letter"], "Credit units": item["credit"],
+                           "Grade points": band["points"]})
+    if term_marks:
+        frame = pd.DataFrame(term_marks)
+        frame["Quality points"] = frame["Credit units"] * frame["Grade points"]
+        credits = frame["Credit units"].sum()
+        cgpa = frame["Quality points"].sum() / credits if credits else 0
+        total_terms = frame[["Session", "Term"]].drop_duplicates().shape[0]
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Cumulative GPA", f"{cgpa:.2f} / 5.00")
+        c2.metric("Recorded terms", total_terms)
+        c3.metric("Graded subject records", len(frame))
+        st.dataframe(frame.drop(columns=["Quality points"]), hide_index=True, use_container_width=True)
+        st.download_button("Download transcript CSV", frame.drop(columns=["Quality points"]).to_csv(index=False).encode("utf-8-sig"), "student_academic_history.csv", "text/csv")
+    else:
+        st.info("No complete term subject results yet. Once both CAT and Exam are saved for a subject, it will appear here.")
+    midterms = [dict(row) for row in marks if row["report_type"] == "Mid-term Report"]
+    if midterms:
+        st.subheader("Mid-term records (not counted toward CGPA)")
+        mid = []
+        for row in midterms:
+            if row["first_score"] is not None and row["second_score"] is not None:
+                mid.append({"Session": row["session"], "Term": row["term"], "Subject": row["subject"],
+                            "Test 1": row["first_score"], "Test 2": row["second_score"], "Total /100": row["first_score"] + row["second_score"]})
+        if mid:
+            st.dataframe(pd.DataFrame(mid), hide_index=True, use_container_width=True)
+
+
+def settings_page():
+    st.title("School Settings & Data Backup")
+    settings = get_school_settings()
+    tab1, tab2, tab3 = st.tabs(["School identity", "Grade keys", "Backup / Restore"])
+    with tab1:
+        with st.form("school_settings_form"):
+            school_name = st.text_input("School name", value=settings.get("school_name", ""))
+            address = st.text_input("School address", value=settings.get("school_address", ""))
+            c1, c2 = st.columns(2)
+            phone = c1.text_input("School phone", value=settings.get("school_phone", ""))
+            email = c2.text_input("School email", value=settings.get("school_email", ""))
+            principal = st.text_input("Principal name", value=settings.get("principal_name", ""))
+            title = st.text_input("Principal title", value=settings.get("principal_title", "Head Principal"))
+            save_school = st.form_submit_button("Save school details", type="primary")
+        if save_school:
+            for key, value in (("school_name", school_name), ("school_address", address), ("school_phone", phone),
+                               ("school_email", email), ("principal_name", principal), ("principal_title", title)):
+                db.set_setting(key, value.strip())
+            st.success("School identity saved.")
+            st.rerun()
+        st.markdown("#### Upload report images")
+        st.write("Upload the school logo and a scanned principal signature image (PNG or JPG). They will appear on printed A4 reports.")
+        col1, col2 = st.columns(2)
+        with col1:
+            logo = st.file_uploader("School logo", type=["png", "jpg", "jpeg"], key="school_logo_upload")
+            if logo and st.button("Save school logo", key="save_logo", type="primary"):
+                db.set_setting("logo_image", base64.b64encode(logo.getvalue()).decode("ascii"))
+                db.set_setting("logo_image_mime", logo.type or "image/png")
+                st.success("School logo uploaded.")
+                st.rerun()
+            if image_uri("logo_image"):
+                st.image(image_uri("logo_image"), width=140, caption="Current logo")
+        with col2:
+            signature = st.file_uploader("Scanned principal signature", type=["png", "jpg", "jpeg"], key="signature_upload")
+            if signature and st.button("Save principal signature", key="save_signature", type="primary"):
+                db.set_setting("principal_signature", base64.b64encode(signature.getvalue()).decode("ascii"))
+                db.set_setting("principal_signature_mime", signature.type or "image/png")
+                st.success("Principal signature uploaded.")
+                st.rerun()
+            if image_uri("principal_signature"):
+                st.image(image_uri("principal_signature"), width=200, caption="Current signature")
+
+    with tab2:
+        st.write("Edit score ranges, result remarks and points used for the cumulative 5-point GPA. Keep ranges non-overlapping and cover scores from 0 to 100.")
+        grades = grade_rows()
+        frame = pd.DataFrame(grades)[["id", "minimum", "maximum", "letter", "remark", "points"]]
+        edited = st.data_editor(frame, hide_index=True, use_container_width=True, key="grade_editor",
+                                disabled=["id"], num_rows="dynamic",
+                                column_config={"id": None, "minimum": st.column_config.NumberColumn("Minimum", min_value=0, max_value=100, step=1),
+                                               "maximum": st.column_config.NumberColumn("Maximum", min_value=0, max_value=100, step=1),
+                                               "letter": st.column_config.TextColumn("Grade"), "remark": st.column_config.TextColumn("Remark"),
+                                               "points": st.column_config.NumberColumn("GPA points", min_value=0, max_value=5, step=0.5)})
+        if st.button("Save grade keys", type="primary"):
+            try:
+                data = []
+                for _, row in edited.iterrows():
+                    if pd.isna(row.get("letter")) or not str(row.get("letter", "")).strip():
+                        continue
+                    low, high = float(row["minimum"]), float(row["maximum"])
+                    if low < 0 or high > 100 or low > high:
+                        raise ValueError("Each range must be between 0 and 100, with minimum no greater than maximum.")
+                    data.append((low, high, str(row["letter"]).strip(), str(row["remark"]).strip(), float(row["points"])))
+                ascending = sorted(data, key=lambda item: item[0])
+                for i in range(1, len(ascending)):
+                    if ascending[i][0] <= ascending[i-1][1]:
+                        raise ValueError("The grade ranges overlap. Adjust them before saving.")
+                if not data:
+                    raise ValueError("Keep at least one grade range.")
+                with db.connect() as conn:
+                    conn.execute("DELETE FROM grades")
+                    conn.executemany("INSERT INTO grades(minimum,maximum,letter,remark,points) VALUES (?,?,?,?,?)", data)
+                st.success("Grade keys saved.")
+                st.rerun()
+            except (ValueError, TypeError) as err:
+                st.error(str(err))
+
+    with tab3:
+        st.write("Download a copy of the complete school database. Keep a backup somewhere separate from this laptop.")
+        if db.DB_PATH.exists():
+            st.download_button("Download database backup", db.DB_PATH.read_bytes(), "nobles_academic_backup.sqlite3", "application/octet-stream")
+        restored = st.file_uploader("Restore from a Nobles Academic SQLite backup", type=["sqlite3", "db"], key="db_restore")
+        if restored and st.button("Validate and restore backup", type="primary"):
+            temp_path = db.DATA_DIR / "restore_check.sqlite3"
+            try:
+                temp_path.write_bytes(restored.getvalue())
+                check = sqlite3.connect(temp_path)
+                integrity = check.execute("PRAGMA integrity_check").fetchone()[0]
+                has_tables = check.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='students'").fetchone()[0]
+                check.close()
+                if integrity != "ok" or not has_tables:
+                    raise ValueError("That file is not a readable Nobles Academic database backup.")
+                temp_path.replace(db.DB_PATH)
+                st.success("Database restored. Reload the app to view the restored school data.")
+                st.rerun()
+            except Exception as err:
+                st.error(f"Backup restore failed: {err}")
+            finally:
+                temp_path.unlink(missing_ok=True)
+
+
+def main():
+    st.sidebar.markdown(f"## 🎓 {APP_TITLE}")
+    st.sidebar.caption(db.setting("school_name", "Nobles International School"))
+    pages = ["Dashboard", "Classes & Students", "Subjects", "Score Entry", "Report Sheets", "Academic History & CGPA", "Settings & Backup"]
+    page = st.sidebar.radio("School office", pages, key="main_navigation")
+    st.sidebar.divider()
+    if page == "Dashboard":
+        dashboard()
+    elif page == "Classes & Students":
+        classes_students_page()
+    elif page == "Subjects":
+        subjects_page()
+    elif page == "Score Entry":
+        score_entry_page()
+    elif page == "Report Sheets":
+        report_sheets_page()
+    elif page == "Academic History & CGPA":
+        academic_history_page()
+    elif page == "Settings & Backup":
+        settings_page()
+
+
+main()
