@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import re
 import sqlite3
 from datetime import date
 from pathlib import Path
@@ -118,14 +119,34 @@ def subjects_for_level(level, active_only=True):
 
 
 def render_context(prefix):
-    sessions = [row[0] for row in db.rows("SELECT DISTINCT session FROM reports ORDER BY session DESC")]
-    if DEFAULT_SESSION not in sessions:
-        sessions.insert(0, DEFAULT_SESSION)
-    if not sessions:
-        sessions = [DEFAULT_SESSION]
+    existing = [row[0] for row in db.rows("SELECT DISTINCT session FROM reports WHERE session<>'' ORDER BY session DESC")]
+    presets = [f"{year}/{year + 1}" for year in range(2026, 2036)]
+    sessions = sorted(
+        set(existing + presets + [DEFAULT_SESSION]),
+        key=lambda value: (int(value[:4]) if re.match(r"^\d{4}/\d{4}$", value) else 0, value),
+        reverse=True,
+    )
+    custom_option = "Enter another session…"
     first_col, second_col, third_col = st.columns([1.1, 1, 1.2])
     with first_col:
-        session = st.selectbox("Academic session", sessions, key=f"{prefix}_session")
+        selected = st.selectbox(
+            "Academic session", sessions + [custom_option], index=sessions.index(DEFAULT_SESSION),
+            key=f"{prefix}_session",
+        )
+        if selected == custom_option:
+            session = st.text_input(
+                "Enter session as YYYY/YYYY", placeholder="e.g. 2036/2037",
+                key=f"{prefix}_custom_session",
+            ).strip()
+            match = re.fullmatch(r"(\d{4})/(\d{4})", session)
+            if not session:
+                st.caption("Type the academic session to continue.")
+                session = None
+            elif not match or int(match.group(2)) != int(match.group(1)) + 1:
+                st.warning("Use two consecutive years, such as 2035/2036.")
+                session = None
+        else:
+            session = selected
     with second_col:
         term = st.selectbox("Term", TERMS, key=f"{prefix}_term")
     with third_col:
@@ -460,6 +481,8 @@ def subjects_page():
 def score_entry_page():
     st.title("Score Entry")
     session, term, report_type = render_context("score")
+    if session is None:
+        return
     class_id = select_class(key="scores_class")
     if class_id is None:
         return
@@ -624,6 +647,8 @@ def report_data(student_id, session, term, report_type):
 def report_sheets_page():
     st.title("Individual Report Sheets")
     session, term, report_type = render_context("report")
+    if session is None:
+        return
     class_id = select_class(key="report_class")
     if class_id is None:
         return

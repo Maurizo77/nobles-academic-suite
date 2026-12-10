@@ -23,7 +23,7 @@ The stop shortcut is **`stop_nobles_academic.bat`**. In VS Code, use **Terminal 
 
 - **Classes & Students:** create Junior or Senior classes and arms, assign class teachers, add students manually or import a CSV. Rosters are alphabetized. Edit names, admission numbers, class details, and active status while keeping earlier scores linked.
 - **Subjects:** Junior and Senior lists are separate. Junior starts with 17 subjects and Senior starts with 23; each level supports up to 25 active subjects. Rename, add or archive subjects as needed. Renaming a subject keeps its historical marks attached.
-- **Score Entry:** enter and correct marks by class and subject. Term reports use CAT /30 plus Exams /70. Mid-term reports use Test 1 /50 plus Test 2 /50 and have no exam.
+- **Score Entry:** enter and correct marks by class and subject. Academic sessions are available through 2035/2036, with a custom session field for any other year. Term reports use CAT /30 plus Exams /70. Mid-term reports use Test 1 /50 plus Test 2 /50 and have no exam.
 - **Individual Report Sheets:** show the correct Junior or Senior heading, school identity, subject results and class statistics, grade keys, attendance, comments, skill ratings, principal signature and closing/resumption dates. The print preview is styled for one A4 portrait sheet; choose A4 in the browser print dialog.
 - **Academic History & CGPA:** keep report records by student, session and term. CGPA uses complete term subject results, subject credit units and the configurable five-point grade key; mid-term results are retained but excluded from CGPA.
 - **Settings & Backup:** edit school details and grade ranges, upload a scanned school logo and principal signature, and download or restore a local database backup.
