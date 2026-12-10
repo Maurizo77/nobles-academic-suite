@@ -127,3 +127,27 @@ body {{ margin: 0; color: #1d2c49; font-family: Arial, Helvetica, sans-serif; fo
 <div class="signatures"><div>{signature_html}{_e(school.get('principal_name'))}<br><small>{_e(school.get('principal_title'))}</small></div><div>Closing Date: {_e(details.get('closing_date') or '—')}<br><br>Resumption Date: {_e(details.get('resumption_date') or '—')}<br><br>Promotion / Status: {_e(details.get('promotion_status') or '—')}</div></div>
 <footer class="foot">{_e(school.get('school_name'))} · {_e(school.get('school_phone'))} · {_e(school.get('school_email'))}</footer>
 </main></body></html>"""
+
+
+def render_report_batch(reports: list[dict]) -> str:
+    """Render a class set of A4 reports with a single print-to-PDF control."""
+    if not reports:
+        return "<!doctype html><html><body>No student reports to print.</body></html>"
+
+    rendered = [render_report(reports[0])]
+    styles = rendered[0].split("<style>", 1)[1].split("</style>", 1)[0]
+    pages = []
+    printbar = '<div class="printbar"><button onclick="window.print()">Print / Save as PDF</button></div>'
+    for index, report in enumerate(reports):
+        page = rendered[0] if index == 0 else render_report(report)
+        contents = page.split('<main class="sheet">', 1)[1].split("</main>", 1)[0]
+        contents = contents.replace(printbar, "", 1)
+        pages.append(f'<main class="sheet">{contents}</main>')
+
+    return f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>{styles}
+@media print {{ main.sheet {{ break-after: page; page-break-after: always; }} main.sheet:last-child {{ break-after: auto; page-break-after: auto; }} }}
+</style></head><body>
+<div class="printbar"><button onclick="window.print()">Print / Save {len(reports)} reports as PDF</button></div>
+{''.join(pages)}
+</body></html>"""

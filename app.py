@@ -13,7 +13,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 import database as db
-from reporting import render_report
+from reporting import render_report, render_report_batch
 
 
 APP_TITLE = "Nobles Academic Suite"
@@ -233,7 +233,7 @@ def dashboard():
     guide = st.columns(3)
     guide[0].markdown("**1 · Set up classes**\n\nCreate each class and arm, then add its class teacher and student roster.")
     guide[1].markdown("**2 · Add subjects and marks**\n\nJunior and senior subjects are preloaded. Adjust either list, then record marks by class and subject.")
-    guide[2].markdown("**3 · Review and print**\n\nOpen an individual report sheet, check scores and comments, then print it on A4 or save as PDF.")
+    guide[2].markdown("**3 · Review and print**\n\nEdit an individual report, print one student, or save a whole-class set as a multi-page A4 PDF.")
     st.subheader("Recent academic records")
     recent = db.rows(
         "SELECT st.name,cl.class_name,cl.arm,r.session,r.term,r.report_type "
@@ -645,6 +645,23 @@ def report_data(student_id, session, term, report_type):
     }
 
 
+def report_payload(data, session, term, report_type):
+    return {
+        "school": data["school"], "student": data["student"],
+        "details": {**data["report"], "session": session, "term": term},
+        "report_type": report_type, "score_rows": data["score_rows"],
+        "total_score": data["total_score"], "maximum_score": data["maximum_score"],
+        "student_average": data["student_average"], "class_average": data["class_average"],
+        "missing_subjects": data["missing_subjects"], "grade_keys": data["grade_keys"],
+        "ratings": {
+            domain: [(trait, values.get(trait)) for trait in traits]
+            for domain, traits in (("Affective", AFFECTIVE_TRAITS), ("Psychomotor", PSYCHOMOTOR_TRAITS))
+            for values in [data["ratings"].get(domain, {})]
+        },
+        "logo_uri": image_uri("logo_image"), "signature_uri": image_uri("principal_signature"),
+    }
+
+
 def report_sheets_page():
     st.title("Individual Report Sheets")
     session, term, report_type = render_context("report")
@@ -657,6 +674,17 @@ def report_sheets_page():
     if not roster:
         st.info("Add a student to this class first.")
         return
+    with st.expander("Print the whole class as one PDF", expanded=False):
+        st.caption("Creates one A4 report page per student in alphabetical order. Save the combined PDF, or print the batch.")
+        if st.button("Prepare class report batch", key=f"batch_print_{class_id}_{session}_{term}_{report_type}"):
+            with st.spinner(f"Preparing {len(roster)} student reports…"):
+                batch_data = [report_data(item["id"], session, term, report_type) for item in roster]
+                batch_payloads = [report_payload(item, session, term, report_type) for item in batch_data]
+            incomplete = sum(item["missing_subjects"] > 0 for item in batch_data)
+            if incomplete:
+                st.warning(f"{incomplete} report(s) have blank subject scores. Blank entries will appear as dashes in the PDF.")
+            components.html(render_report_batch(batch_payloads), height=900, scrolling=True)
+
     student_id = st.selectbox("Student", [item["id"] for item in roster],
                               format_func=lambda sid: next(f"{item['name']} · {item['admission_no']}" for item in roster if item["id"] == sid),
                               key=f"report_student_{class_id}")
@@ -708,17 +736,7 @@ def report_sheets_page():
 
     st.markdown("#### Print preview")
     st.caption("Use **Print / Save as PDF** inside the sheet and choose A4 paper in the print dialog.")
-    payload = {
-        "school": data["school"], "student": data["student"], "details": {**data["report"], "session": session, "term": term},
-        "report_type": report_type, "score_rows": data["score_rows"], "total_score": data["total_score"],
-        "maximum_score": data["maximum_score"], "student_average": data["student_average"],
-        "class_average": data["class_average"], "missing_subjects": data["missing_subjects"],
-        "grade_keys": data["grade_keys"],
-        "ratings": {domain: [(trait, values.get(trait)) for trait in traits]
-                    for domain, traits in (("Affective", AFFECTIVE_TRAITS), ("Psychomotor", PSYCHOMOTOR_TRAITS))
-                    for values in [data["ratings"].get(domain, {})]},
-        "logo_uri": image_uri("logo_image"), "signature_uri": image_uri("principal_signature"),
-    }
+    payload = report_payload(data, session, term, report_type)
     components.html(render_report(payload), height=1210, scrolling=True)
 
 
