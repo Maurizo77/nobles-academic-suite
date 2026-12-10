@@ -17,6 +17,7 @@ from reporting import render_report
 
 
 APP_TITLE = "Nobles Academic Suite"
+DEVELOPER = "ENGR Maurizo"
 DEFAULT_SESSION = "2026/2027"
 TERMS = ["First Term", "Second Term", "Third Term"]
 REPORT_TYPES = ["Term Report", "Mid-term Report"]
@@ -32,7 +33,7 @@ PSYCHOMOTOR_TRAITS = [
 ]
 
 db.init_db()
-st.set_page_config(page_title=APP_TITLE, page_icon="🎓", layout="wide", initial_sidebar_state="expanded")
+st.set_page_config(page_title=f"{APP_TITLE} by {DEVELOPER}", page_icon="🎓", layout="wide", initial_sidebar_state="expanded")
 
 st.markdown(
     """
@@ -879,6 +880,7 @@ def settings_page():
 def main():
     st.sidebar.markdown(f"## 🎓 {APP_TITLE}")
     st.sidebar.caption(db.setting("school_name", "Nobles International School"))
+    st.sidebar.caption(f"Built by {DEVELOPER}")
     pages = ["Dashboard", "Classes & Students", "Subjects", "Score Entry", "Report Sheets", "Academic History & CGPA", "Settings & Backup"]
     page = st.sidebar.radio("School office", pages, key="main_navigation")
     st.sidebar.divider()
