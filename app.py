@@ -993,13 +993,24 @@ def main(user: dict):
     st.sidebar.caption(db.setting("school_name", "Nobles International School"))
     st.sidebar.caption(f"Built by {DEVELOPER}")
     auth.sidebar_controls(user)
-    pages = ["Dashboard", "Classes & Students", "Subjects", "Score Entry", "Report Sheets", "Academic History & CGPA"]
     if user["role"] == "Administrator":
-        pages.extend(["Staff Accounts", "Settings & Backup"])
+        pages = [
+            "Dashboard", "Classes & Students", "Subjects", "Score Entry",
+            "Report Sheets", "Academic History & CGPA", "Staff Accounts", "Settings & Backup",
+        ]
+    else:
+        # Teachers use the app for school setup and score entry only.
+        # Report printing, CGPA, staff administration, and backup stay administrator-only.
+        pages = ["Classes & Students", "Subjects", "Score Entry"]
+    if st.session_state.get("main_navigation") not in pages:
+        st.session_state["main_navigation"] = pages[0]
     page = st.sidebar.radio("School office", pages, key="main_navigation")
     st.sidebar.divider()
     if page == "Dashboard":
-        dashboard()
+        if user["role"] == "Administrator":
+            dashboard()
+        else:
+            st.error("The dashboard is available to the administrator only.")
     elif page == "Classes & Students":
         classes_students_page()
     elif page == "Subjects":
@@ -1007,13 +1018,25 @@ def main(user: dict):
     elif page == "Score Entry":
         score_entry_page()
     elif page == "Report Sheets":
-        report_sheets_page(user)
+        if user["role"] == "Administrator":
+            report_sheets_page(user)
+        else:
+            st.error("Report sheets are available to the administrator only.")
     elif page == "Academic History & CGPA":
-        academic_history_page()
+        if user["role"] == "Administrator":
+            academic_history_page()
+        else:
+            st.error("Academic history and CGPA are available to the administrator only.")
     elif page == "Staff Accounts":
-        staff_accounts_page(user)
+        if user["role"] == "Administrator":
+            staff_accounts_page(user)
+        else:
+            st.error("Staff account management is available to the administrator only.")
     elif page == "Settings & Backup":
-        settings_page(user)
+        if user["role"] == "Administrator":
+            settings_page(user)
+        else:
+            st.error("Settings and backups are available to the administrator only.")
 
 
 main(current_user)
