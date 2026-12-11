@@ -3,6 +3,7 @@
 setlocal
 cd /d "%~dp0"
 set "APP_PORT=8519"
+set "NOBLES_LOCAL_SETUP=1"
 set "APP_PYTHON=%~dp0.venv\Scripts\python.exe"
 if not exist "%APP_PYTHON%" set "APP_PYTHON=%~dp0..\venv\Scripts\python.exe"
 if not exist "%APP_PYTHON%" (

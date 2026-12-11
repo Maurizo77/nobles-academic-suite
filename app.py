@@ -12,6 +12,7 @@ import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 
+import auth
 import database as db
 from reporting import render_report, render_report_batch
 
@@ -66,6 +67,9 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
+
+
+current_user = auth.require_login()
 
 
 def as_dict(row):
@@ -701,7 +705,7 @@ def report_payload(data, session, term, report_type):
     }
 
 
-def report_sheets_page():
+def report_sheets_page(user: dict):
     st.title("Individual Report Sheets")
     session, term, report_type = render_context("report")
     if session is None:
@@ -738,12 +742,19 @@ def report_sheets_page():
             c1, c2 = st.columns(2)
             present = c1.number_input("Days present", min_value=0, step=1, value=int(current.get("days_present") or 0))
             opened = c2.number_input("School days open", min_value=0, step=1, value=int(current.get("days_open") or 0))
-            principal_comment = st.text_area("Principal comment", value=current.get("principal_comment", ""), height=100)
+            principal_comment = current.get("principal_comment", "")
+            if user["role"] == "Administrator":
+                principal_comment = st.text_area("Principal comment", value=principal_comment, height=100)
+            else:
+                st.caption("The principal comment is reserved for an administrator.")
             save_details = st.form_submit_button("Save report details", type="primary")
         if save_details:
             rid = data["report_id"] or db.get_or_create_report(student_id, session, term, report_type)
-            db.run("UPDATE reports SET days_present=?,days_open=?,principal_comment=? WHERE id=?",
-                   (present, opened, principal_comment.strip(), rid))
+            if user["role"] == "Administrator":
+                db.run("UPDATE reports SET days_present=?,days_open=?,principal_comment=? WHERE id=?",
+                       (present, opened, principal_comment.strip(), rid))
+            else:
+                db.run("UPDATE reports SET days_present=?,days_open=? WHERE id=?", (present, opened, rid))
             st.success("Report details saved.")
             st.rerun()
 
@@ -831,10 +842,10 @@ def academic_history_page():
             st.dataframe(pd.DataFrame(mid), hide_index=True, use_container_width=True)
 
 
-def settings_page():
+def settings_page(user: dict):
     st.title("School Settings & Data Backup")
     settings = get_school_settings()
-    tab1, tab2, tab3 = st.tabs(["School identity", "Grade keys", "Backup / Restore"])
+    tab1, tab2, tab3, tab4 = st.tabs(["School identity", "Grade keys", "Backup / Restore", "Staff accounts"])
     with tab1:
         with st.form("school_settings_form"):
             school_name = st.text_input("School name", value=settings.get("school_name", ""))
@@ -965,12 +976,21 @@ def settings_page():
             finally:
                 temp_path.unlink(missing_ok=True)
 
+    with tab4:
+        if user["role"] == "Administrator":
+            auth.staff_management_page(user)
+        else:
+            st.info("Only an administrator can manage staff accounts.")
 
-def main():
+
+def main(user: dict):
     st.sidebar.markdown(f"## 🎓 {APP_TITLE}")
     st.sidebar.caption(db.setting("school_name", "Nobles International School"))
     st.sidebar.caption(f"Built by {DEVELOPER}")
-    pages = ["Dashboard", "Classes & Students", "Subjects", "Score Entry", "Report Sheets", "Academic History & CGPA", "Settings & Backup"]
+    auth.sidebar_controls(user)
+    pages = ["Dashboard", "Classes & Students", "Subjects", "Score Entry", "Report Sheets", "Academic History & CGPA"]
+    if user["role"] == "Administrator":
+        pages.append("Settings & Backup")
     page = st.sidebar.radio("School office", pages, key="main_navigation")
     st.sidebar.divider()
     if page == "Dashboard":
@@ -982,11 +1002,11 @@ def main():
     elif page == "Score Entry":
         score_entry_page()
     elif page == "Report Sheets":
-        report_sheets_page()
+        report_sheets_page(user)
     elif page == "Academic History & CGPA":
         academic_history_page()
     elif page == "Settings & Backup":
-        settings_page()
+        settings_page(user)
 
 
-main()
+main(current_user)

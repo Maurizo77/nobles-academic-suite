@@ -1,4 +1,4 @@
-"""SQLite storage for the local Nobles Academic report app."""
+"""SQLite storage for the Nobles Academic Suite."""
 
 from __future__ import annotations
 
@@ -95,6 +95,15 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS staff_accounts (
+                id INTEGER PRIMARY KEY,
+                username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                display_name TEXT NOT NULL DEFAULT '',
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL CHECK(role IN ('Administrator','Teacher')),
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
             CREATE TABLE IF NOT EXISTS classes (
                 id INTEGER PRIMARY KEY,
@@ -225,6 +234,48 @@ def set_setting(key: str, value: str) -> None:
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         (key, value),
     )
+
+
+def staff_count() -> int:
+    return int(one("SELECT COUNT(*) FROM staff_accounts")[0])
+
+
+def staff_by_username(username: str) -> sqlite3.Row | None:
+    return one(
+        "SELECT * FROM staff_accounts WHERE username=? COLLATE NOCASE",
+        (username.strip(),),
+    )
+
+
+def staff_by_id(staff_id: int) -> sqlite3.Row | None:
+    return one("SELECT * FROM staff_accounts WHERE id=?", (staff_id,))
+
+
+def staff_accounts() -> list[sqlite3.Row]:
+    return rows(
+        "SELECT id,username,display_name,role,active,created_at "
+        "FROM staff_accounts ORDER BY display_name COLLATE NOCASE,username COLLATE NOCASE"
+    )
+
+
+def create_staff_account(
+    username: str,
+    display_name: str,
+    password_hash: str,
+    role: str,
+) -> int:
+    return run(
+        "INSERT INTO staff_accounts(username,display_name,password_hash,role) VALUES (?,?,?,?)",
+        (username.strip(), display_name.strip(), password_hash, role),
+    )
+
+
+def update_staff_password(staff_id: int, password_hash: str) -> None:
+    run("UPDATE staff_accounts SET password_hash=? WHERE id=?", (password_hash, staff_id))
+
+
+def set_staff_active(staff_id: int, active: bool) -> None:
+    run("UPDATE staff_accounts SET active=? WHERE id=?", (1 if active else 0, staff_id))
 
 
 def get_or_create_report(student_id: int, session: str, term: str, report_type: str) -> int:

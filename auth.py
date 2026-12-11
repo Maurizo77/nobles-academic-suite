@@ -1,0 +1,294 @@
+"""School username/password authentication for Nobles Academic Suite."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import os
+import re
+import secrets
+import sqlite3
+import time
+
+import streamlit as st
+
+import database as db
+
+
+_PASSWORD_SCHEME = "pbkdf2_sha256"
+_PASSWORD_ITERATIONS = 600_000
+_SESSION_USER_KEY = "nobles_staff_user"
+_LOGIN_FAILURES_KEY = "nobles_login_failures"
+_LOGIN_LOCK_KEY = "nobles_login_locked_until"
+_USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9._-]{3,40}$")
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, _PASSWORD_ITERATIONS
+    )
+    return f"{_PASSWORD_SCHEME}${_PASSWORD_ITERATIONS}${salt.hex()}${digest.hex()}"
+
+
+def verify_password(password: str, encoded: str) -> bool:
+    try:
+        scheme, iteration_text, salt_hex, digest_hex = encoded.split("$", 3)
+        iterations = int(iteration_text)
+        if scheme != _PASSWORD_SCHEME or not 100_000 <= iterations <= 2_000_000:
+            return False
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(digest_hex)
+        actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
+        return hmac.compare_digest(actual, expected)
+    except (ValueError, TypeError):
+        return False
+
+
+def validate_credentials(username: str, password: str, display_name: str = "") -> str | None:
+    if not _USERNAME_PATTERN.fullmatch(username.strip()):
+        return "Use a username with 3–40 letters, numbers, dots, underscores or hyphens."
+    if len(password) < 12:
+        return "Use a password or passphrase with at least 12 characters."
+    if len(password) > 256:
+        return "The password is too long. Use 256 characters or fewer."
+    if display_name and len(display_name.strip()) > 100:
+        return "The staff name must be 100 characters or fewer."
+    return None
+
+
+def create_account(username: str, display_name: str, password: str, role: str) -> int:
+    error = validate_credentials(username, password, display_name)
+    if error:
+        raise ValueError(error)
+    if role not in {"Administrator", "Teacher"}:
+        raise ValueError("Choose Administrator or Teacher for the account role.")
+    return db.create_staff_account(
+        username.strip().lower(), display_name.strip(), hash_password(password), role
+    )
+
+
+def seed_initial_admin_from_secrets() -> str | None:
+    """Create the first cloud administrator from protected host secrets, if configured."""
+    if db.staff_count():
+        return None
+    try:
+        config = st.secrets.get("auth", {})
+    except Exception:
+        config = {}
+    username = str(config.get("initial_admin_username", os.getenv("NOBLES_INITIAL_ADMIN_USERNAME", ""))).strip()
+    password = str(config.get("initial_admin_password", os.getenv("NOBLES_INITIAL_ADMIN_PASSWORD", "")))
+    display_name = str(config.get("initial_admin_name", "School Administrator")).strip()
+    if not username and not password:
+        return None
+    if not username or not password:
+        return "Add both initial_admin_username and initial_admin_password under [auth] in the host's protected secrets."
+    error = validate_credentials(username, password, display_name)
+    if error:
+        return f"The initial administrator secrets need correction: {error}"
+    try:
+        create_account(username, display_name, password, "Administrator")
+    except sqlite3.IntegrityError:
+        return "The initial administrator username already exists."
+    return None
+
+
+def _current_local_setup_allowed() -> bool:
+    return os.getenv("NOBLES_LOCAL_SETUP", "").strip() == "1"
+
+
+def _setup_first_local_admin() -> None:
+    st.title("Set up school administrator")
+    st.caption("Create the first administrator account on this laptop. There is no public self-registration.")
+    with st.form("first_admin_setup"):
+        name = st.text_input("Administrator name")
+        username = st.text_input("School username")
+        password = st.text_input("Password or passphrase", type="password")
+        confirm = st.text_input("Confirm password", type="password")
+        submitted = st.form_submit_button("Create administrator account", type="primary")
+    if submitted:
+        if password != confirm:
+            st.error("The passwords do not match.")
+            return
+        try:
+            create_account(username, name, password, "Administrator")
+        except (ValueError, sqlite3.IntegrityError) as err:
+            st.error(str(err) if str(err) else "That username is already in use.")
+            return
+        st.session_state[_SESSION_USER_KEY] = {
+            "id": db.staff_by_username(username)["id"],
+            "username": username.strip().lower(),
+            "display_name": name.strip() or username.strip(),
+            "role": "Administrator",
+        }
+        st.success("Administrator account created.")
+        st.rerun()
+
+
+def _login_form() -> None:
+    st.title("Nobles Academic Suite")
+    st.subheader("Staff sign in")
+    st.caption("Use the school username and password issued by the administrator.")
+    locked_until = float(st.session_state.get(_LOGIN_LOCK_KEY, 0))
+    if time.time() < locked_until:
+        remaining = max(1, int(locked_until - time.time()))
+        st.warning(f"Too many unsuccessful attempts. Try again in {remaining} seconds.")
+        return
+    with st.form("staff_login"):
+        username = st.text_input("School username")
+        password = st.text_input("Password", type="password")
+        submitted = st.form_submit_button("Sign in", type="primary")
+    if not submitted:
+        return
+    account = db.staff_by_username(username)
+    if account and account["active"] and verify_password(password, account["password_hash"]):
+        st.session_state[_SESSION_USER_KEY] = {
+            "id": account["id"],
+            "username": account["username"],
+            "display_name": account["display_name"] or account["username"],
+            "role": account["role"],
+        }
+        st.session_state[_LOGIN_FAILURES_KEY] = 0
+        st.session_state.pop(_LOGIN_LOCK_KEY, None)
+        st.rerun()
+    failures = int(st.session_state.get(_LOGIN_FAILURES_KEY, 0)) + 1
+    st.session_state[_LOGIN_FAILURES_KEY] = failures
+    if failures >= 5:
+        st.session_state[_LOGIN_LOCK_KEY] = time.time() + 60
+        st.session_state[_LOGIN_FAILURES_KEY] = 0
+        st.warning("Too many unsuccessful attempts. Sign-in is paused for one minute.")
+    else:
+        st.error("Username or password is incorrect, or the account is inactive.")
+
+
+def require_login() -> dict:
+    """Require an active staff account before rendering any school records."""
+    setup_error = seed_initial_admin_from_secrets()
+    if setup_error:
+        st.error(setup_error)
+        st.stop()
+    if db.staff_count() == 0:
+        if _current_local_setup_allowed():
+            _setup_first_local_admin()
+        else:
+            st.title("Staff sign-in is not configured")
+            st.error("The school administrator must configure the first staff account in the hosting secrets before staff can sign in.")
+            st.stop()
+        st.stop()
+
+    session_user = st.session_state.get(_SESSION_USER_KEY)
+    if session_user:
+        account = db.staff_by_id(int(session_user.get("id", 0)))
+        if account and account["active"]:
+            return {
+                "id": account["id"],
+                "username": account["username"],
+                "display_name": account["display_name"] or account["username"],
+                "role": account["role"],
+            }
+        st.session_state.pop(_SESSION_USER_KEY, None)
+    _login_form()
+    st.stop()
+
+
+def sidebar_controls(user: dict) -> None:
+    st.sidebar.caption(f"Signed in: {user['display_name']} · {user['role']}")
+    if st.sidebar.button("Sign out", key="staff_sign_out"):
+        st.session_state.pop(_SESSION_USER_KEY, None)
+        st.rerun()
+    with st.sidebar.expander("Change my password"):
+        with st.form("change_my_password"):
+            current = st.text_input("Current password", type="password")
+            new = st.text_input("New password", type="password")
+            confirm = st.text_input("Confirm new password", type="password")
+            submitted = st.form_submit_button("Update password")
+        if submitted:
+            account = db.staff_by_id(int(user["id"]))
+            error = validate_credentials(user["username"], new)
+            if not account or not verify_password(current, account["password_hash"]):
+                st.sidebar.error("Current password is incorrect.")
+            elif error:
+                st.sidebar.error(error)
+            elif new != confirm:
+                st.sidebar.error("The new passwords do not match.")
+            else:
+                db.update_staff_password(int(user["id"]), hash_password(new))
+                st.sidebar.success("Password updated.")
+                st.rerun()
+
+
+def staff_management_page(current_user: dict) -> None:
+    st.subheader("Authorized staff accounts")
+    st.caption("Each teacher signs in with an individual school username and password. Passwords are stored as salted hashes.")
+    with st.form("create_staff_account"):
+        cols = st.columns(2)
+        name = cols[0].text_input("Staff name")
+        username = cols[1].text_input("School username")
+        password = cols[0].text_input("Initial password", type="password")
+        confirm_password = cols[0].text_input("Confirm initial password", type="password")
+        role = cols[1].selectbox("Role", ["Teacher", "Administrator"])
+        create = st.form_submit_button("Create staff account", type="primary")
+    if create:
+        if password != confirm_password:
+            st.error("The passwords do not match.")
+        else:
+            try:
+                create_account(username, name, password, role)
+                st.success(f"Account created for {name.strip() or username.strip()}.")
+                st.rerun()
+            except (ValueError, sqlite3.IntegrityError) as err:
+                st.error(str(err) if str(err) else "That username is already in use.")
+
+    accounts = [dict(row) for row in db.staff_accounts()]
+    if not accounts:
+        st.info("No staff accounts have been created.")
+        return
+    st.dataframe(
+        [
+            {
+                "Name": row["display_name"],
+                "Username": row["username"],
+                "Role": row["role"],
+                "Status": "Active" if row["active"] else "Disabled",
+            }
+            for row in accounts
+        ],
+        hide_index=True,
+        use_container_width=True,
+    )
+    by_id = {row["id"]: row for row in accounts}
+    selected_id = st.selectbox(
+        "Select a staff account",
+        list(by_id),
+        format_func=lambda staff_id: f"{by_id[staff_id]['display_name']} · {by_id[staff_id]['username']} · {by_id[staff_id]['role']}",
+    )
+    selected = by_id[selected_id]
+    action_cols = st.columns(2)
+    with action_cols[0].form("reset_staff_password"):
+        reset_password = st.text_input("New password for selected account", type="password")
+        reset_confirm = st.text_input("Confirm new password", type="password")
+        reset = st.form_submit_button("Reset password")
+    if reset:
+        error = validate_credentials(selected["username"], reset_password)
+        if error:
+            st.error(error)
+        elif reset_password != reset_confirm:
+            st.error("The passwords do not match.")
+        else:
+            db.update_staff_password(int(selected_id), hash_password(reset_password))
+            st.success("Staff password reset.")
+            st.rerun()
+
+    with action_cols[1]:
+        next_active = not bool(selected["active"])
+        action_label = "Enable selected account" if next_active else "Disable selected account"
+        if st.button(action_label, key=f"toggle_staff_{selected_id}"):
+            active_admins = sum(row["role"] == "Administrator" and row["active"] for row in accounts)
+            if not next_active and selected["role"] == "Administrator" and active_admins <= 1:
+                st.error("Keep at least one active administrator account.")
+            elif int(selected_id) == int(current_user["id"]) and not next_active:
+                st.error("You cannot disable the account you are currently using.")
+            else:
+                db.set_staff_active(int(selected_id), next_active)
+                st.success("Account enabled." if next_active else "Account disabled.")
+                st.rerun()
