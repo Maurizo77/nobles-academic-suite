@@ -845,7 +845,7 @@ def academic_history_page():
 def settings_page(user: dict):
     st.title("School Settings & Data Backup")
     settings = get_school_settings()
-    tab1, tab2, tab3, tab4 = st.tabs(["School identity", "Grade keys", "Backup / Restore", "Staff accounts"])
+    tab1, tab2, tab3 = st.tabs(["School identity", "Grade keys", "Backup / Restore"])
     with tab1:
         with st.form("school_settings_form"):
             school_name = st.text_input("School name", value=settings.get("school_name", ""))
@@ -976,11 +976,16 @@ def settings_page(user: dict):
             finally:
                 temp_path.unlink(missing_ok=True)
 
-    with tab4:
-        if user["role"] == "Administrator":
-            auth.staff_management_page(user)
-        else:
-            st.info("Only an administrator can manage staff accounts.")
+
+
+def staff_accounts_page(user: dict):
+    st.title("Staff Accounts")
+    accounts = [dict(row) for row in db.staff_accounts()]
+    teacher_count = sum(row["role"] == "Teacher" for row in accounts)
+    st.caption(f"{teacher_count} teacher account(s) · {len(accounts)} total staff account(s)")
+    if teacher_count == 0:
+        st.info("No teacher accounts have been created yet. Use the form below to add each teacher with a separate school username and password.")
+    auth.staff_management_page(user)
 
 
 def main(user: dict):
@@ -990,7 +995,7 @@ def main(user: dict):
     auth.sidebar_controls(user)
     pages = ["Dashboard", "Classes & Students", "Subjects", "Score Entry", "Report Sheets", "Academic History & CGPA"]
     if user["role"] == "Administrator":
-        pages.append("Settings & Backup")
+        pages.extend(["Staff Accounts", "Settings & Backup"])
     page = st.sidebar.radio("School office", pages, key="main_navigation")
     st.sidebar.divider()
     if page == "Dashboard":
@@ -1005,6 +1010,8 @@ def main(user: dict):
         report_sheets_page(user)
     elif page == "Academic History & CGPA":
         academic_history_page()
+    elif page == "Staff Accounts":
+        staff_accounts_page(user)
     elif page == "Settings & Backup":
         settings_page(user)
 

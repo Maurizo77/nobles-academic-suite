@@ -26,8 +26,8 @@ The stop shortcut is **`stop_nobles_academic.bat`**. In VS Code, use **Terminal 
 - **Score Entry:** enter and correct marks by class and subject. Academic sessions are available through 2035/2036, with a custom session field for any other year. Term reports use CAT /30 plus Exams /70. Mid-term reports use Test 1 /50 plus Test 2 /50 and have no exam.
 - **Individual and Class Report Printing:** edit an individual student's principal comment, attendance and ratings, then print or save that report as an A4 PDF. Set closing and resumption dates once per session and term in Settings. Result status is calculated from completed marks and the configured grade key, so it refreshes after score changes. Prepare the whole class in alphabetical order as one multi-page A4 PDF for printing or sharing.
 - **Academic History & CGPA:** keep report records by student, session and term. CGPA uses complete term subject results, subject credit units and the configurable five-point grade key; mid-term results are retained but excluded from CGPA.
-- **Staff sign-in:** each staff member uses an individual school username and password. Administrators create, disable and reset accounts. Passwords are stored as salted PBKDF2 hashes. Teachers can enter scores and ratings; administrator-only settings, backups and principal comments are protected.
-- **Settings & Backup:** edit school details and grade ranges, upload a scanned school logo and principal signature, manage staff accounts, and download or restore a local database backup.
+- **Staff Accounts:** each staff member uses an individual school username and password. Administrators create, disable and reset accounts. Passwords are stored as salted PBKDF2 hashes. Teachers can enter scores and ratings; administrator-only settings, backups and principal comments are protected.
+- **Settings & Backup:** edit school details and grade ranges, upload a scanned school logo and principal signature, and download or restore a local database backup.
 
 The supplied school logo has been extracted from the report PDF and is included at `assets/nobles_school_logo.png`; it is ready to appear on report sheets. Upload a higher-resolution logo from Settings at any time to replace it.
 
@@ -43,7 +43,7 @@ Agricultural Science; Biology; Chemistry; Christian Religious Studies; Civic Edu
 
 The school database is `data/nobles_academic.sqlite3`. This file is intentionally excluded from Git because it may contain children’s names, scores and report comments. Use the Backup page regularly and keep a backup somewhere safe. The app does not upload student records to ChatGPT, the old report site, GitHub, or a hosting provider.
 
-On first launch on this laptop, the start shortcut opens a one-time administrator setup form. Create a strong school username and password, then add each teacher under **Settings & Backup → Staff accounts**. Teachers can change their own password from the sidebar. Keep the local database and backups private.
+On first launch on this laptop, the start shortcut opens a one-time administrator setup form. Create a strong school username and password, then add each teacher under the administrator-only **Staff Accounts** page in the sidebar. Teachers can change their own password from the sidebar. Keep the local database and backups private.
 
 For Streamlit hosting, set the initial administrator in the app's protected **Secrets** settings before staff sign in. Use the example below, replacing the placeholders with a new username and a unique password of at least 12 characters. Never commit real credentials to GitHub or send them in chat.
 
