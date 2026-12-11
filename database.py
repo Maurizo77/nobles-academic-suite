@@ -76,7 +76,7 @@ DEFAULT_SETTINGS = {
     "school_phone": "234-7073336268",
     "school_email": "noblesuyo@gmail.com",
     "principal_name": "",
-    "principal_title": "Head Principal",
+    "principal_title": "Principal",
 }
 
 
@@ -130,6 +130,7 @@ def init_db() -> None:
                 report_type TEXT NOT NULL CHECK(report_type IN ('Term Report','Mid-term Report')),
                 class_teacher_comment TEXT NOT NULL DEFAULT '',
                 academic_manager_comment TEXT NOT NULL DEFAULT '',
+                principal_comment TEXT NOT NULL DEFAULT '',
                 days_present INTEGER,
                 days_open INTEGER,
                 closing_date TEXT NOT NULL DEFAULT '',
@@ -165,6 +166,9 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_reports_context ON reports(session, term, report_type);
             """
         )
+        report_columns = {row[1] for row in conn.execute("PRAGMA table_info(reports)")}
+        if "principal_comment" not in report_columns:
+            conn.execute("ALTER TABLE reports ADD COLUMN principal_comment TEXT NOT NULL DEFAULT ''")
         for key, value in DEFAULT_SETTINGS.items():
             conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES (?,?)", (key, value))
         if conn.execute("SELECT COUNT(*) FROM grades").fetchone()[0] == 0:

@@ -121,10 +121,9 @@ body {{ margin: 0; color: #1d2c49; font-family: Arial, Helvetica, sans-serif; fo
 </section>
 <table class="score-table"><colgroup><col style="width:20%"><col style="width:7%"><col style="width:7%"><col style="width:7%"><col style="width:8%"><col style="width:7%"><col style="width:7%"><col style="width:6%"><col style="width:6%"><col style="width:25%"></colgroup><thead><tr><th>Subject</th><th>{score_headers[0]}</th><th>{score_headers[1]}</th><th>Total<br><small>/100</small></th><th>Class Avg.</th><th>Highest</th><th>Lowest</th><th>Position</th><th>Grade</th><th>Remark</th></tr></thead><tbody>{''.join(score_rows)}</tbody></table>
 <section class="lower"><div class="box"><h3>Cognitive Grade Keys</h3><div class="keys">{grade_keys}</div>
-<div class="comment"><h3>Class Teacher Comment</h3><p>{_e(details.get('class_teacher_comment')) or '—'}</p></div>
-<div class="comment"><h3>Academic Manager Comment</h3><p>{_e(details.get('academic_manager_comment')) or '—'}</p></div></div>
+<div class="comment"><h3>Principal Comment</h3><p>{_e(details.get('principal_comment')) or '—'}</p></div></div>
 <div>{''.join(domains) if domains else '<section class="domain"><h3>Affective and Psychomotor Ratings</h3><p>Ratings have not been recorded.</p></section>'}</div></section>
-<div class="signatures"><div>{signature_html}{_e(school.get('principal_name'))}<br><small>{_e(school.get('principal_title'))}</small></div><div>Closing Date: {_e(details.get('closing_date') or '—')}<br><br>Resumption Date: {_e(details.get('resumption_date') or '—')}<br><br>Promotion / Status: {_e(details.get('promotion_status') or '—')}</div></div>
+<div class="signatures"><div>{signature_html}{_e(school.get('principal_name'))}<br><small>{_e(school.get('principal_title') or 'Principal')}</small></div><div>Closing Date: {_e(details.get('closing_date') or '—')}<br><br>Resumption Date: {_e(details.get('resumption_date') or '—')}<br><br>Status: {_e(details.get('promotion_status') or 'Pending')}</div></div>
 <footer class="foot">{_e(school.get('school_name'))} · {_e(school.get('school_phone'))} · {_e(school.get('school_email'))}</footer>
 </main></body></html>"""
 

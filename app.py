@@ -119,14 +119,23 @@ def subjects_for_level(level, active_only=True):
     return [dict(row) for row in db.rows(sql, (level,))]
 
 
-def render_context(prefix):
+def academic_session_options():
     existing = [row[0] for row in db.rows("SELECT DISTINCT session FROM reports WHERE session<>'' ORDER BY session DESC")]
     presets = [f"{year}/{year + 1}" for year in range(2026, 2036)]
-    sessions = sorted(
+    return sorted(
         set(existing + presets + [DEFAULT_SESSION]),
         key=lambda value: (int(value[:4]) if re.match(r"^\d{4}/\d{4}$", value) else 0, value),
         reverse=True,
     )
+
+
+def report_period_setting_key(session, term, field):
+    period = re.sub(r"[^A-Za-z0-9]+", "_", f"{session}_{term}").strip("_").lower()
+    return f"report_period_{period}_{field}"
+
+
+def render_context(prefix):
+    sessions = academic_session_options()
     custom_option = "Enter another session…"
     first_col, second_col, third_col = st.columns([1.1, 1, 1.2])
     with first_col:
@@ -214,7 +223,9 @@ def image_uri(setting_key):
 
 def get_school_settings():
     keys = list(db.DEFAULT_SETTINGS) + ["logo_image", "logo_image_mime", "principal_signature", "principal_signature_mime"]
-    return {key: db.setting(key, db.DEFAULT_SETTINGS.get(key, "")) for key in keys}
+    settings = {key: db.setting(key, db.DEFAULT_SETTINGS.get(key, "")) for key in keys}
+    settings["principal_title"] = "Principal"
+    return settings
 
 
 def dashboard():
@@ -595,8 +606,12 @@ def report_data(student_id, session, term, report_type):
     result_rows = []
     values = []
     missing = 0
+    required_score_fields = ("first_score", "second_score") if report_type == "Mid-term Report" else ("first_score", "exam_score")
+    incomplete_assessments = 0
     for subject in subjects:
         score = scores.get(subject["id"])
+        if not score or any(score.get(field) is None for field in required_score_fields):
+            incomplete_assessments += 1
         total = report_score(score, report_type)
         if total is None:
             missing += 1
@@ -634,6 +649,26 @@ def report_data(student_id, session, term, report_type):
     else:
         ratings = {}
     settings = get_school_settings()
+    period_dates = {
+        "closing_date": db.setting(report_period_setting_key(session, term, "closing_date"), report.get("closing_date", "")),
+        "resumption_date": db.setting(report_period_setting_key(session, term, "resumption_date"), report.get("resumption_date", "")),
+    }
+    status = "Pending"
+    if values:
+        if incomplete_assessments:
+            status = "Incomplete"
+        else:
+            overall_band = grade_for(average, grade_list)
+            if not overall_band.get("letter"):
+                status = "Review"
+            elif (
+                str(overall_band.get("remark", "")).strip().casefold() in {"fail", "failed"}
+                or str(overall_band.get("letter", "")).strip().casefold() in {"f", "fail"}
+                or (overall_band.get("points") is not None and float(overall_band["points"]) <= 0)
+            ):
+                status = "Fail"
+            else:
+                status = "Pass"
     class_info = db.one("SELECT * FROM classes WHERE id=?", (student["class_id"],))
     student["class_teacher"] = dict(class_info)["class_teacher"] if class_info else ""
     return {
@@ -642,13 +677,17 @@ def report_data(student_id, session, term, report_type):
         "student_average": number_text(average) if average is not None else "—",
         "class_average": number_text(class_average) if class_average is not None else "—",
         "missing_subjects": missing, "ratings": ratings, "school": settings, "grade_keys": grade_list,
+        "period_dates": period_dates, "status": status, "incomplete_assessments": incomplete_assessments,
     }
 
 
 def report_payload(data, session, term, report_type):
     return {
         "school": data["school"], "student": data["student"],
-        "details": {**data["report"], "session": session, "term": term},
+        "details": {
+            **data["report"], **data["period_dates"], "session": session, "term": term,
+            "promotion_status": data["status"],
+        },
         "report_type": report_type, "score_rows": data["score_rows"],
         "total_score": data["total_score"], "maximum_score": data["maximum_score"],
         "student_average": data["student_average"], "class_average": data["class_average"],
@@ -692,22 +731,19 @@ def report_sheets_page():
     if data["missing_subjects"]:
         st.warning(f"{data['missing_subjects']} of {len(data['subjects'])} active subject scores are blank for this report. Check completeness before printing.")
 
-    with st.expander("Edit comments, attendance, dates and promotion", expanded=False):
+    st.caption(f"Automatically calculated result status: **{data['status']}**. It updates when saved scores change; all required marks must be entered for a Pass/Fail status.")
+    with st.expander("Edit comments and attendance", expanded=False):
         current = data["report"]
         with st.form(f"report_details_{student_id}_{session}_{term}_{report_type}"):
             c1, c2 = st.columns(2)
             present = c1.number_input("Days present", min_value=0, step=1, value=int(current.get("days_present") or 0))
             opened = c2.number_input("School days open", min_value=0, step=1, value=int(current.get("days_open") or 0))
-            closing = st.text_input("Closing date", value=current.get("closing_date", ""), placeholder="e.g. 12 December 2026")
-            resumption = st.text_input("Resumption date", value=current.get("resumption_date", ""), placeholder="e.g. 11 January 2027")
-            promotion = st.text_input("Promotion / status", value=current.get("promotion_status", ""), placeholder="e.g. Pass")
-            teacher_comment = st.text_area("Class teacher comment", value=current.get("class_teacher_comment", ""), height=80)
-            manager_comment = st.text_area("Academic manager comment", value=current.get("academic_manager_comment", ""), height=80)
+            principal_comment = st.text_area("Principal comment", value=current.get("principal_comment", ""), height=100)
             save_details = st.form_submit_button("Save report details", type="primary")
         if save_details:
             rid = data["report_id"] or db.get_or_create_report(student_id, session, term, report_type)
-            db.run("UPDATE reports SET days_present=?,days_open=?,closing_date=?,resumption_date=?,promotion_status=?,class_teacher_comment=?,academic_manager_comment=? WHERE id=?",
-                   (present, opened, closing.strip(), resumption.strip(), promotion.strip(), teacher_comment.strip(), manager_comment.strip(), rid))
+            db.run("UPDATE reports SET days_present=?,days_open=?,principal_comment=? WHERE id=?",
+                   (present, opened, principal_comment.strip(), rid))
             st.success("Report details saved.")
             st.rerun()
 
@@ -807,14 +843,49 @@ def settings_page():
             phone = c1.text_input("School phone", value=settings.get("school_phone", ""))
             email = c2.text_input("School email", value=settings.get("school_email", ""))
             principal = st.text_input("Principal name", value=settings.get("principal_name", ""))
-            title = st.text_input("Principal title", value=settings.get("principal_title", "Head Principal"))
+            st.caption("The report will show the role as Principal.")
             save_school = st.form_submit_button("Save school details", type="primary")
         if save_school:
             for key, value in (("school_name", school_name), ("school_address", address), ("school_phone", phone),
-                               ("school_email", email), ("principal_name", principal), ("principal_title", title)):
+                               ("school_email", email), ("principal_name", principal), ("principal_title", "Principal")):
                 db.set_setting(key, value.strip())
             st.success("School identity saved.")
             st.rerun()
+        st.markdown("#### Closing and resumption dates")
+        st.caption("Set these once for each academic session and term. They will appear on every student's term and mid-term report for that period.")
+        sessions = academic_session_options()
+        custom_session = "Enter another session…"
+        date_cols = st.columns([1.2, 1])
+        with date_cols[0]:
+            selected_date_session = st.selectbox(
+                "Academic session for these dates", sessions + [custom_session],
+                index=sessions.index(DEFAULT_SESSION), key="settings_date_session",
+            )
+            if selected_date_session == custom_session:
+                date_session = st.text_input(
+                    "Enter session as YYYY/YYYY", placeholder="e.g. 2036/2037", key="settings_custom_date_session",
+                ).strip()
+                match = re.fullmatch(r"(\d{4})/(\d{4})", date_session)
+                if date_session and (not match or int(match.group(2)) != int(match.group(1)) + 1):
+                    st.warning("Use two consecutive years, such as 2035/2036.")
+                    date_session = ""
+            else:
+                date_session = selected_date_session
+        with date_cols[1]:
+            date_term = st.selectbox("Term", TERMS, key="settings_date_term")
+        if date_session:
+            closing_key = report_period_setting_key(date_session, date_term, "closing_date")
+            resumption_key = report_period_setting_key(date_session, date_term, "resumption_date")
+            date_form_suffix = re.sub(r"[^A-Za-z0-9]+", "_", date_session + "_" + date_term)
+            with st.form(f"report_period_dates_{date_form_suffix}"):
+                closing = st.text_input("Closing date", value=db.setting(closing_key), placeholder="e.g. 12 December 2026")
+                resumption = st.text_input("Resumption date", value=db.setting(resumption_key), placeholder="e.g. 11 January 2027")
+                save_dates = st.form_submit_button("Save report dates", type="primary")
+            if save_dates:
+                db.set_setting(closing_key, closing.strip())
+                db.set_setting(resumption_key, resumption.strip())
+                st.success(f"Dates saved for {date_session} · {date_term}.")
+                st.rerun()
         st.markdown("#### Upload report images")
         st.write("Upload the school logo and a scanned principal signature image (PNG or JPG). They will appear on printed A4 reports.")
         col1, col2 = st.columns(2)
