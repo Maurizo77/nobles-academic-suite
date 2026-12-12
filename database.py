@@ -274,6 +274,13 @@ def update_staff_password(staff_id: int, password_hash: str) -> None:
     run("UPDATE staff_accounts SET password_hash=? WHERE id=?", (password_hash, staff_id))
 
 
+def update_staff_details(staff_id: int, username: str, display_name: str, role: str) -> None:
+    run(
+        "UPDATE staff_accounts SET username=?,display_name=?,role=? WHERE id=?",
+        (username.strip(), display_name.strip(), role, staff_id),
+    )
+
+
 def set_staff_active(staff_id: int, active: bool) -> None:
     run("UPDATE staff_accounts SET active=? WHERE id=?", (1 if active else 0, staff_id))
 

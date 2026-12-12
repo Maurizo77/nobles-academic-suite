@@ -45,15 +45,22 @@ def verify_password(password: str, encoded: str) -> bool:
         return False
 
 
-def validate_credentials(username: str, password: str, display_name: str = "") -> str | None:
+def validate_staff_details(username: str, display_name: str = "") -> str | None:
     if not _USERNAME_PATTERN.fullmatch(username.strip()):
         return "Use a username with 3–40 letters, numbers, dots, underscores or hyphens."
+    if display_name and len(display_name.strip()) > 100:
+        return "The staff name must be 100 characters or fewer."
+    return None
+
+
+def validate_credentials(username: str, password: str, display_name: str = "") -> str | None:
+    error = validate_staff_details(username, display_name)
+    if error:
+        return error
     if len(password) < 12:
         return "Use a password or passphrase with at least 12 characters."
     if len(password) > 256:
         return "The password is too long. Use 256 characters or fewer."
-    if display_name and len(display_name.strip()) > 100:
-        return "The staff name must be 100 characters or fewer."
     return None
 
 
@@ -263,6 +270,43 @@ def staff_management_page(current_user: dict) -> None:
         format_func=lambda staff_id: f"{by_id[staff_id]['display_name']} · {by_id[staff_id]['username']} · {by_id[staff_id]['role']}",
     )
     selected = by_id[selected_id]
+    st.markdown("#### Edit selected staff account")
+    st.caption("Changes to a username or role take effect the next time this staff member signs in.")
+    with st.form(f"edit_staff_account_{selected_id}"):
+        edit_cols = st.columns(2)
+        edited_name = edit_cols[0].text_input("Staff name", value=selected["display_name"])
+        edited_username = edit_cols[1].text_input("School username", value=selected["username"])
+        edited_role = st.selectbox(
+            "Role", ["Teacher", "Administrator"],
+            index=["Teacher", "Administrator"].index(selected["role"]),
+        )
+        confirm_role_change = st.checkbox("Confirm this role change if the selected role is different")
+        save_details = st.form_submit_button("Save staff details", type="primary")
+    if save_details:
+        error = validate_staff_details(edited_username, edited_name)
+        if error:
+            st.error(error)
+        elif edited_role != selected["role"] and not confirm_role_change:
+            st.error("Confirm the role change before saving it.")
+        elif int(selected_id) == int(current_user["id"]) and edited_role != current_user["role"]:
+            st.error("You cannot change your own role while signed in.")
+        elif (
+            bool(selected["active"])
+            and selected["role"] == "Administrator"
+            and edited_role != "Administrator"
+            and sum(row["role"] == "Administrator" and row["active"] for row in accounts) <= 1
+        ):
+            st.error("Keep at least one active administrator account.")
+        else:
+            try:
+                db.update_staff_details(
+                    int(selected_id), edited_username.strip().lower(), edited_name.strip(), edited_role
+                )
+                st.success("Staff details saved.")
+                st.rerun()
+            except sqlite3.IntegrityError:
+                st.error("That username already belongs to another staff account.")
+
     action_cols = st.columns(2)
     with action_cols[0].form("reset_staff_password"):
         reset_password = st.text_input("New password for selected account", type="password")
