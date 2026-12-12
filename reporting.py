@@ -20,8 +20,10 @@ def render_report(data: dict) -> str:
 
     if data["report_type"] == "Mid-term Report":
         score_headers = ("Test 1<br><small>/50</small>", "Test 2<br><small>/50</small>")
+        raw_mark_label = "Test 1 and Test 2"
     else:
         score_headers = ("CAT<br><small>/30</small>", "Exams<br><small>/70</small>")
+        raw_mark_label = "CAT and Exam"
 
     score_rows = []
     for row in data["score_rows"]:
@@ -88,6 +90,8 @@ body {{ margin: 0; color: #1d2c49; font-family: Arial, Helvetica, sans-serif; fo
 .score-table td {{ font-size:6.6pt; }} .score-table .subject {{ text-align:left; font-weight:600; }}
 .score-table .total {{ background:#f8f6fa; font-weight:700; }} .score-table .grade {{ font-weight:700; }}
 .score-table small {{ font-size:5.8pt; }} .score-table .empty {{ padding:4mm; }}
+.score-note {{ margin:1mm 0 0; color:#51607a; font-size:6pt; font-style:italic; }}
+.cognitive-title {{ margin:2mm 0 1mm; color:#075697; text-align:center; font-size:9pt; font-weight:700; }}
 .lower {{ display:grid; grid-template-columns: 1.1fr .9fr; gap:2mm; margin-top:2mm; }}
 .box {{ border:1px solid #b9cde2; border-radius:2mm; padding:1.6mm 2mm; }}
 .box h3 {{ margin:0 0 1.2mm; font-size:8pt; text-align:center; color:#bd2670; border-bottom:1px solid #175b9b; padding-bottom:1mm; }}
@@ -119,7 +123,9 @@ body {{ margin: 0; color: #1d2c49; font-family: Arial, Helvetica, sans-serif; fo
 <div class="metric"><small>Class Average</small><b>{_e(data.get('class_average'))}<em>%</em></b></div>
 <div class="metric"><small class="result-label">Score Entry</small><b style="font-size:8pt">{_e(completion)}</b></div>
 </section>
-<table class="score-table"><colgroup><col style="width:20%"><col style="width:7%"><col style="width:7%"><col style="width:7%"><col style="width:8%"><col style="width:7%"><col style="width:7%"><col style="width:6%"><col style="width:6%"><col style="width:25%"></colgroup><thead><tr><th>Subject</th><th>{score_headers[0]}</th><th>{score_headers[1]}</th><th>Total<br><small>/100</small></th><th>Class Avg.</th><th>Highest</th><th>Lowest</th><th>Position</th><th>Grade</th><th>Remark</th></tr></thead><tbody>{''.join(score_rows)}</tbody></table>
+<div class="cognitive-title">Cognitive Domain · Subject Results</div>
+<table class="score-table"><colgroup><col style="width:20%"><col style="width:7%"><col style="width:7%"><col style="width:7%"><col style="width:8%"><col style="width:7%"><col style="width:7%"><col style="width:6%"><col style="width:6%"><col style="width:25%"></colgroup><thead><tr><th>Subject</th><th>{score_headers[0]}</th><th>{score_headers[1]}</th><th>Adjusted Total<br><small>/100</small></th><th>Class Avg.</th><th>Highest</th><th>Lowest</th><th>Position</th><th>Grade</th><th>Remark</th></tr></thead><tbody>{''.join(score_rows)}</tbody></table>
+<p class="score-note">{_e(raw_mark_label)} marks above are the original saved scores. Subject totals, class averages, positions and grades include the class-arm benchmark adjustment. Raw marks remain available for correction.</p>
 <section class="lower"><div class="box"><h3>Cognitive Grade Keys</h3><div class="keys">{grade_keys}</div>
 <div class="comment"><h3>Principal Comment</h3><p>{_e(details.get('principal_comment')) or '—'}</p></div></div>
 <div>{''.join(domains) if domains else '<section class="domain"><h3>Affective and Psychomotor Ratings</h3><p>Ratings have not been recorded.</p></section>'}</div></section>

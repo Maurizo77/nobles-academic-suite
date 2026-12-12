@@ -85,11 +85,16 @@ def connect() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 30000")
+    conn.execute("PRAGMA synchronous = FULL")
     return conn
 
 
 def init_db() -> None:
     with connect() as conn:
+        integrity = conn.execute("PRAGMA quick_check").fetchone()[0]
+        if integrity != "ok":
+            raise sqlite3.DatabaseError(f"SQLite quick_check failed: {integrity}")
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS settings (
@@ -137,6 +142,11 @@ def init_db() -> None:
                 session TEXT NOT NULL,
                 term TEXT NOT NULL,
                 report_type TEXT NOT NULL CHECK(report_type IN ('Term Report','Mid-term Report')),
+                class_id_snapshot INTEGER,
+                class_level_snapshot TEXT NOT NULL DEFAULT '',
+                class_name_snapshot TEXT NOT NULL DEFAULT '',
+                class_arm_snapshot TEXT NOT NULL DEFAULT '',
+                class_teacher_snapshot TEXT NOT NULL DEFAULT '',
                 class_teacher_comment TEXT NOT NULL DEFAULT '',
                 academic_manager_comment TEXT NOT NULL DEFAULT '',
                 principal_comment TEXT NOT NULL DEFAULT '',
@@ -176,8 +186,30 @@ def init_db() -> None:
             """
         )
         report_columns = {row[1] for row in conn.execute("PRAGMA table_info(reports)")}
-        if "principal_comment" not in report_columns:
-            conn.execute("ALTER TABLE reports ADD COLUMN principal_comment TEXT NOT NULL DEFAULT ''")
+        report_migrations = {
+            "principal_comment": "TEXT NOT NULL DEFAULT ''",
+            "class_id_snapshot": "INTEGER",
+            "class_level_snapshot": "TEXT NOT NULL DEFAULT ''",
+            "class_name_snapshot": "TEXT NOT NULL DEFAULT ''",
+            "class_arm_snapshot": "TEXT NOT NULL DEFAULT ''",
+            "class_teacher_snapshot": "TEXT NOT NULL DEFAULT ''",
+        }
+        for column, declaration in report_migrations.items():
+            if column not in report_columns:
+                conn.execute(f"ALTER TABLE reports ADD COLUMN {column} {declaration}")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_reports_class_period "
+            "ON reports(class_id_snapshot,session,term,report_type)"
+        )
+        conn.execute(
+            "UPDATE reports SET "
+            "class_id_snapshot=COALESCE(class_id_snapshot,(SELECT st.class_id FROM students st WHERE st.id=reports.student_id)), "
+            "class_level_snapshot=COALESCE(NULLIF(class_level_snapshot,''),(SELECT cl.level FROM students st JOIN classes cl ON cl.id=st.class_id WHERE st.id=reports.student_id)), "
+            "class_name_snapshot=COALESCE(NULLIF(class_name_snapshot,''),(SELECT cl.class_name FROM students st JOIN classes cl ON cl.id=st.class_id WHERE st.id=reports.student_id)), "
+            "class_arm_snapshot=COALESCE(NULLIF(class_arm_snapshot,''),(SELECT cl.arm FROM students st JOIN classes cl ON cl.id=st.class_id WHERE st.id=reports.student_id)), "
+            "class_teacher_snapshot=COALESCE(NULLIF(class_teacher_snapshot,''),(SELECT cl.class_teacher FROM students st JOIN classes cl ON cl.id=st.class_id WHERE st.id=reports.student_id)) "
+            "WHERE class_id_snapshot IS NULL OR class_level_snapshot='' OR class_name_snapshot=''"
+        )
         for key, value in DEFAULT_SETTINGS.items():
             conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES (?,?)", (key, value))
         if conn.execute("SELECT COUNT(*) FROM grades").fetchone()[0] == 0:
@@ -287,9 +319,29 @@ def set_staff_active(staff_id: int, active: bool) -> None:
 
 def get_or_create_report(student_id: int, session: str, term: str, report_type: str) -> int:
     with connect() as conn:
+        class_row = conn.execute(
+            "SELECT cl.id,cl.level,cl.class_name,cl.arm,cl.class_teacher "
+            "FROM students st JOIN classes cl ON cl.id=st.class_id WHERE st.id=?",
+            (student_id,),
+        ).fetchone()
+        if class_row is None:
+            raise ValueError("The student is not linked to an active class record.")
         conn.execute(
-            "INSERT OR IGNORE INTO reports(student_id,session,term,report_type) VALUES (?,?,?,?)",
-            (student_id, session, term, report_type),
+            "INSERT OR IGNORE INTO reports(student_id,session,term,report_type,class_id_snapshot,"
+            "class_level_snapshot,class_name_snapshot,class_arm_snapshot,class_teacher_snapshot) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            (student_id, session, term, report_type, class_row["id"], class_row["level"],
+             class_row["class_name"], class_row["arm"], class_row["class_teacher"]),
+        )
+        conn.execute(
+            "UPDATE reports SET class_id_snapshot=COALESCE(class_id_snapshot,?), "
+            "class_level_snapshot=CASE WHEN class_level_snapshot='' THEN ? ELSE class_level_snapshot END, "
+            "class_name_snapshot=CASE WHEN class_name_snapshot='' THEN ? ELSE class_name_snapshot END, "
+            "class_arm_snapshot=CASE WHEN class_arm_snapshot='' THEN ? ELSE class_arm_snapshot END, "
+            "class_teacher_snapshot=CASE WHEN class_teacher_snapshot='' THEN ? ELSE class_teacher_snapshot END "
+            "WHERE student_id=? AND session=? AND term=? AND report_type=?",
+            (class_row["id"], class_row["level"], class_row["class_name"], class_row["arm"],
+             class_row["class_teacher"], student_id, session, term, report_type),
         )
         return int(
             conn.execute(
@@ -310,3 +362,57 @@ def upsert_score(report_id: int, subject_id: int, first, second, exam) -> None:
         "second_score=excluded.second_score, exam_score=excluded.exam_score",
         (report_id, subject_id, first, second, exam),
     )
+
+
+def save_score_batch(class_id: int, subject_id: int, session: str, term: str,
+                     report_type: str, score_rows: list[tuple[int, float | None, float | None, float | None]]) -> None:
+    """Save an entire class/subject score grid atomically, preserving report class snapshots."""
+    with connect() as conn:
+        class_row = conn.execute("SELECT * FROM classes WHERE id=? AND active=1", (class_id,)).fetchone()
+        subject_row = conn.execute("SELECT level FROM subjects WHERE id=? AND active=1", (subject_id,)).fetchone()
+        if class_row is None:
+            raise ValueError("The selected class is no longer active. Reload the page and try again.")
+        if subject_row is None or subject_row["level"] != class_row["level"]:
+            raise ValueError("The subject does not belong to the selected class level. Reload and select it again.")
+
+        for student_id, first, second, exam in score_rows:
+            student = conn.execute(
+                "SELECT id FROM students WHERE id=? AND class_id=? AND active=1",
+                (student_id, class_id),
+            ).fetchone()
+            if student is None:
+                raise ValueError("A student in this score grid has moved or been archived. Reload the page before saving.")
+
+            conn.execute(
+                "INSERT OR IGNORE INTO reports(student_id,session,term,report_type,class_id_snapshot,"
+                "class_level_snapshot,class_name_snapshot,class_arm_snapshot,class_teacher_snapshot) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (student_id, session, term, report_type, class_row["id"], class_row["level"],
+                 class_row["class_name"], class_row["arm"], class_row["class_teacher"]),
+            )
+            report = conn.execute(
+                "SELECT id,class_id_snapshot FROM reports WHERE student_id=? AND session=? AND term=? AND report_type=?",
+                (student_id, session, term, report_type),
+            ).fetchone()
+            if report["class_id_snapshot"] not in (None, class_id):
+                raise ValueError("A student already has this report period under another class. No marks in this batch were saved.")
+            conn.execute(
+                "UPDATE reports SET class_id_snapshot=COALESCE(class_id_snapshot,?), "
+                "class_level_snapshot=CASE WHEN class_level_snapshot='' THEN ? ELSE class_level_snapshot END, "
+                "class_name_snapshot=CASE WHEN class_name_snapshot='' THEN ? ELSE class_name_snapshot END, "
+                "class_arm_snapshot=CASE WHEN class_arm_snapshot='' THEN ? ELSE class_arm_snapshot END, "
+                "class_teacher_snapshot=CASE WHEN class_teacher_snapshot='' THEN ? ELSE class_teacher_snapshot END "
+                "WHERE id=?",
+                (class_row["id"], class_row["level"], class_row["class_name"], class_row["arm"],
+                 class_row["class_teacher"], report["id"]),
+            )
+            values = (first, second, exam)
+            if all(value is None for value in values):
+                conn.execute("DELETE FROM scores WHERE report_id=? AND subject_id=?", (report["id"], subject_id))
+            else:
+                conn.execute(
+                    "INSERT INTO scores(report_id,subject_id,first_score,second_score,exam_score) VALUES (?,?,?,?,?) "
+                    "ON CONFLICT(report_id,subject_id) DO UPDATE SET first_score=excluded.first_score, "
+                    "second_score=excluded.second_score, exam_score=excluded.exam_score",
+                    (report["id"], subject_id, first, second, exam),
+                )

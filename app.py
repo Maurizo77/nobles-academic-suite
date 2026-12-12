@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import logging
 import re
 import sqlite3
 from datetime import date
@@ -33,8 +34,14 @@ PSYCHOMOTOR_TRAITS = [
     "Communication Skills", "Painting and Drawing", "Entertainment Skills",
 ]
 
-db.init_db()
 st.set_page_config(page_title=f"{APP_TITLE} by {DEVELOPER}", page_icon="🎓", layout="wide", initial_sidebar_state="expanded")
+try:
+    db.init_db()
+except (sqlite3.Error, OSError):
+    logging.exception("The Nobles Academic database could not be opened during startup.")
+    st.title(APP_TITLE)
+    st.error("The school database could not be opened. Close another copy of the app, check available disk space, then restore the latest database backup from Settings if needed.")
+    st.stop()
 
 st.markdown(
     """
@@ -113,6 +120,28 @@ def students_for_class(class_id, active_only=False):
         sql += " AND active=1"
     sql += " ORDER BY name COLLATE NOCASE, admission_no COLLATE NOCASE"
     return [dict(row) for row in db.rows(sql, (class_id,))]
+
+
+def students_for_report_class(class_id, session, term, report_type):
+    return [dict(row) for row in db.rows(
+        "SELECT DISTINCT st.* FROM students st LEFT JOIN reports r ON r.student_id=st.id "
+        "AND r.class_id_snapshot=? AND r.session=? AND r.term=? AND r.report_type=? "
+        "WHERE r.id IS NOT NULL OR (st.class_id=? AND st.active=1 AND NOT EXISTS ("
+        "SELECT 1 FROM reports other WHERE other.student_id=st.id AND other.session=? "
+        "AND other.term=? AND other.report_type=? AND COALESCE(other.class_id_snapshot,st.class_id)<>?)) "
+        "ORDER BY st.name COLLATE NOCASE,st.admission_no COLLATE NOCASE",
+        (class_id, session, term, report_type, class_id, session, term, report_type, class_id),
+    )]
+
+
+def students_for_score_entry(class_id, session, term, report_type):
+    return [dict(row) for row in db.rows(
+        "SELECT st.* FROM students st WHERE st.class_id=? AND st.active=1 AND NOT EXISTS ("
+        "SELECT 1 FROM reports r WHERE r.student_id=st.id AND r.session=? AND r.term=? "
+        "AND r.report_type=? AND COALESCE(r.class_id_snapshot,st.class_id)<>?) "
+        "ORDER BY st.name COLLATE NOCASE,st.admission_no COLLATE NOCASE",
+        (class_id, session, term, report_type, class_id),
+    )]
 
 
 def subjects_for_level(level, active_only=True):
@@ -202,9 +231,55 @@ def report_score(score, report_type):
         parts = [score.get("first_score"), score.get("second_score")]
     else:
         parts = [score.get("first_score"), score.get("exam_score")]
-    if all(part is None for part in parts):
+    if any(part is None for part in parts):
         return None
-    return sum(float(part or 0) for part in parts)
+    return sum(float(part) for part in parts)
+
+
+def calculate_result_status(values, any_score_entered, incomplete_assessments, grades):
+    if not any_score_entered:
+        return "Pending", "No assessment marks have been entered yet."
+    if incomplete_assessments:
+        return "Incomplete", "Enter both assessment marks for every active subject before finalising this result."
+    average = sum(values) / len(values) if values else None
+    if average is None:
+        return "Pending", "No complete subject totals are available yet."
+    band = grade_for(average, grades)
+    if not band.get("letter"):
+        return "Review", "The student average does not fall inside a configured grade band. Check Grade Keys in Settings."
+    if (
+        str(band.get("remark", "")).strip().casefold() in {"fail", "failed"}
+        or str(band.get("letter", "")).strip().casefold() in {"f", "fail"}
+        or (band.get("points") is not None and float(band["points"]) <= 0)
+    ):
+        return "Fail", f"The adjusted student average is {number_text(average)}%, within the configured failing grade band."
+    return "Pass", f"The adjusted student average is {number_text(average)}%, within a passing grade band."
+
+
+def moderate_class_scores(raw_scores, level):
+    """Apply the school's benchmark rule to complete raw totals for one class/subject."""
+    complete = {int(student_id): float(score) for student_id, score in raw_scores.items() if score is not None}
+    if not complete:
+        return {}
+    benchmark = 70.0 if level == "Junior" else 60.0
+    lowest = min(complete.values())
+    gap = max(0.0, benchmark - lowest)
+    increment = gap / 10.0
+    adjusted = {}
+    for student_id, raw in complete.items():
+        if raw == lowest and gap > 0:
+            value = benchmark
+        elif gap > 0:
+            value = max(benchmark, raw + increment)
+        else:
+            value = raw
+        adjusted[student_id] = min(100.0, value)
+    return adjusted
+
+
+def senior_class_number(class_name):
+    match = re.match(r"^\s*SSS?\s*([1-3])(?:\D|$)", str(class_name or ""), re.IGNORECASE)
+    return int(match.group(1)) if match else None
 
 
 def add_admission_no(class_id):
@@ -377,6 +452,31 @@ def classes_students_page():
                 except (sqlite3.IntegrityError, ValueError) as err:
                     st.error(f"Could not save this roster: {err}")
 
+            destinations = [item for item in active_classes() if item["id"] != class_id]
+            with st.expander("Promote or move a student to another class/arm"):
+                st.caption("This keeps the student's record ID and saved results. Earlier reports retain their recorded class details.")
+                if not destinations:
+                    st.info("Add another class or arm before moving a student.")
+                elif roster:
+                    with st.form(f"move_student_{class_id}"):
+                        move_student_id = st.selectbox(
+                            "Student to move", [item["id"] for item in roster],
+                            format_func=lambda sid: next(f"{item['name']} · {item['admission_no']}" for item in roster if item["id"] == sid),
+                        )
+                        destination_id = st.selectbox(
+                            "New class and arm", [item["id"] for item in destinations],
+                            format_func=lambda cid: class_label(next(item for item in destinations if item["id"] == cid)),
+                        )
+                        move_student = st.form_submit_button("Move student", type="primary")
+                    if move_student:
+                        try:
+                            db.run("UPDATE students SET class_id=? WHERE id=? AND class_id=?",
+                                   (destination_id, move_student_id, class_id))
+                            st.success("Student moved. Their previous term reports remain linked to the original class.")
+                            st.rerun()
+                        except sqlite3.IntegrityError:
+                            st.error("That admission number already exists in the destination class. Correct the admission number first.")
+
     with tabs[2]:
         st.subheader("Import a roster from CSV")
         st.write("Required columns: **Full Name, Level, Class**. Optional columns: **Admission No, Sex, Arm, Class Teacher**. A class arm is created if needed.")
@@ -503,10 +603,10 @@ def score_entry_page():
     if class_id is None:
         return
     cls = as_dict(db.one("SELECT * FROM classes WHERE id=?", (class_id,)))
-    students = students_for_class(class_id, active_only=True)
+    students = students_for_score_entry(class_id, session, term, report_type)
     subjects = subjects_for_level(cls["level"])
     if not students:
-        st.warning("Add active students to this class before entering scores.")
+        st.warning("There are no students available for score entry in this class and report period. A student who already has a report under another class for this period is kept with that original class record.")
         return
     if not subjects:
         st.warning(f"Add {cls['level'].lower()} subjects before entering scores.")
@@ -517,13 +617,13 @@ def score_entry_page():
     subject = next(item for item in subjects if item["id"] == subject_id)
     first_label, first_max, second_label, second_max = ("Test 1", 50, "Test 2", 50) if report_type == "Mid-term Report" else ("CAT", 30, "Exams", 70)
     st.caption(f"{class_label(cls)} · {subject['name']} · {session} · {term} · {report_type}")
-    st.info(f"{first_label} is out of {first_max}; {second_label} is out of {second_max}. Combined score is out of 100.")
-    grades = grade_rows()
+    benchmark = 70 if cls["level"] == "Junior" else 60
+    st.info(f"{first_label} is out of {first_max}; {second_label} is out of {second_max}. The saved marks stay editable as entered. The report applies the {benchmark}% class-arm benchmark rule to complete totals.")
     score_by_student = {}
     for row in db.rows(
-        "SELECT st.id student_id,sc.first_score,sc.second_score,sc.exam_score FROM students st "
-        "JOIN reports r ON r.student_id=st.id JOIN scores sc ON sc.report_id=r.id "
-        "WHERE st.class_id=? AND sc.subject_id=? AND r.session=? AND r.term=? AND r.report_type=?",
+        "SELECT r.student_id,sc.first_score,sc.second_score,sc.exam_score FROM reports r "
+        "JOIN scores sc ON sc.report_id=r.id "
+        "WHERE r.class_id_snapshot=? AND sc.subject_id=? AND r.session=? AND r.term=? AND r.report_type=?",
         (class_id, subject_id, session, term, report_type),
     ):
         score_by_student[int(row["student_id"])] = dict(row)
@@ -534,10 +634,9 @@ def score_entry_page():
             first, second = old.get("first_score"), old.get("second_score")
         else:
             first, second = old.get("first_score"), old.get("exam_score")
-        total = (float(first or 0) + float(second or 0)) if first is not None or second is not None else None
-        letter = grade_for(total, grades)["letter"] if total is not None else ""
+        total = (float(first) + float(second)) if first is not None and second is not None else None
         rows.append({"_student_id": student["id"], "Admission No.": student["admission_no"], "Student Name": student["name"],
-                     first_label: first, second_label: second, "Total /100": total, "Grade": letter})
+                     first_label: first, second_label: second, "Raw total /100": total})
     frame = pd.DataFrame(rows)
     with st.form("score_entry_form"):
         edited = st.data_editor(
@@ -549,10 +648,9 @@ def score_entry_page():
                 "Student Name": st.column_config.TextColumn(disabled=True),
                 first_label: st.column_config.NumberColumn(first_label, min_value=0, max_value=first_max, step=0.5, format="%.1f"),
                 second_label: st.column_config.NumberColumn(second_label, min_value=0, max_value=second_max, step=0.5, format="%.1f"),
-                "Total /100": st.column_config.NumberColumn("Total /100", disabled=True, format="%.1f"),
-                "Grade": st.column_config.TextColumn("Grade", disabled=True),
+                "Raw total /100": st.column_config.NumberColumn("Raw total /100", disabled=True, format="%.1f"),
             },
-            disabled=["_student_id", "Admission No.", "Student Name", "Total /100", "Grade"],
+            disabled=["_student_id", "Admission No.", "Student Name", "Raw total /100"],
         )
         save = st.form_submit_button("Save scores", type="primary")
     if save:
@@ -565,84 +663,99 @@ def score_entry_page():
                 invalid.append(f"{row['Student Name']}: {first_label} must be 0–{first_max}.")
             if second is not None and not 0 <= second <= second_max:
                 invalid.append(f"{row['Student Name']}: {second_label} must be 0–{second_max}.")
-            values.append((int(row["_student_id"]), first, second))
+            exam = None if report_type == "Mid-term Report" else second
+            second_test = second if report_type == "Mid-term Report" else None
+            values.append((int(row["_student_id"]), first, second_test, exam))
         if invalid:
             st.error("Please correct these values: " + " ".join(invalid[:5]))
         else:
-            for student_id, first, second in values:
-                report_id = db.get_or_create_report(student_id, session, term, report_type)
-                exam = None if report_type == "Mid-term Report" else second
-                second_test = second if report_type == "Mid-term Report" else None
-                db.upsert_score(report_id, subject_id, first, second_test, exam)
-            st.success(f"Saved {len(values)} score row(s). You can edit them and save again if you spot a typing mistake.")
-            st.rerun()
-    entered = sum(1 for item in rows if item["Total /100"] is not None and not pd.isna(item["Total /100"]))
-    st.caption(f"{entered} of {len(students)} students have a score saved for this subject and report period.")
+            try:
+                db.save_score_batch(class_id, subject_id, session, term, report_type, values)
+                st.success(f"Saved all {len(values)} score row(s). You can edit them and save again if you spot a typing mistake.")
+                st.rerun()
+            except (ValueError, sqlite3.Error) as err:
+                st.error(f"No score rows in this save were committed. Reload the page and check the database connection: {err}")
+    entered = sum(1 for item in rows if item["Raw total /100"] is not None and not pd.isna(item["Raw total /100"]))
+    st.caption(f"{entered} of {len(students)} students have both assessment marks saved for this subject and report period.")
 
 
 def report_data(student_id, session, term, report_type):
-    student = db.one(
-        "SELECT st.*,cl.level,cl.class_name,cl.arm,cl.class_teacher FROM students st JOIN classes cl ON cl.id=st.class_id WHERE st.id=?",
-        (student_id,),
-    )
-    student = as_dict(student)
-    report_row = db.one("SELECT * FROM reports WHERE student_id=? AND session=? AND term=? AND report_type=?",
-                        (student_id, session, term, report_type))
-    report = as_dict(report_row)
+    student = as_dict(db.one(
+        "SELECT st.*,cl.level,cl.class_name,cl.arm,cl.class_teacher FROM students st "
+        "JOIN classes cl ON cl.id=st.class_id WHERE st.id=?", (student_id,),
+    ))
+    report = as_dict(db.one(
+        "SELECT * FROM reports WHERE student_id=? AND session=? AND term=? AND report_type=?",
+        (student_id, session, term, report_type),
+    ))
     report_id = report.get("id")
+    report_class_id = report.get("class_id_snapshot") or student.get("class_id")
+    report_level = report.get("class_level_snapshot") or student.get("level")
+    for field in ("class_name", "arm", "class_teacher"):
+        student[field] = report.get(f"{field}_snapshot") or student.get(field, "")
+    student["level"] = report_level
     scores = {}
     if report_id:
         scores = {int(row["subject_id"]): dict(row) for row in db.rows("SELECT * FROM scores WHERE report_id=?", (report_id,))}
-    subjects = subjects_for_level(student["level"])
-    roster = students_for_class(student["class_id"], active_only=True)
-    peer_scores = {}
-    if roster:
-        peer_ids = [item["id"] for item in roster]
-        marks = db.rows(
-            "SELECT st.id student_id,sc.subject_id,sc.first_score,sc.second_score,sc.exam_score FROM students st "
-            "JOIN reports r ON r.student_id=st.id JOIN scores sc ON sc.report_id=r.id "
-            "WHERE st.class_id=? AND st.active=1 AND r.session=? AND r.term=? AND r.report_type=?",
-            (student["class_id"], session, term, report_type),
-        )
-        for mark in marks:
-            peer_scores.setdefault(int(mark["subject_id"]), {})[int(mark["student_id"])] = report_score(dict(mark), report_type)
+    subjects = subjects_for_level(report_level)
+    marks = db.rows(
+        "SELECT r.student_id,sc.subject_id,sc.first_score,sc.second_score,sc.exam_score FROM reports r "
+        "JOIN scores sc ON sc.report_id=r.id WHERE r.class_id_snapshot=? AND r.session=? AND r.term=? AND r.report_type=?",
+        (report_class_id, session, term, report_type),
+    ) if report_class_id else []
+    subject_by_id = {int(item["id"]): item for item in subjects}
+    for subject_id in {int(mark["subject_id"]) for mark in marks} | set(scores):
+        if subject_id not in subject_by_id:
+            archived_subject = db.one("SELECT * FROM subjects WHERE id=? AND level=?", (subject_id, report_level))
+            if archived_subject:
+                subject_by_id[subject_id] = dict(archived_subject)
+    subjects = sorted(subject_by_id.values(), key=lambda item: item["name"].casefold())
+    raw_by_subject = {}
+    for mark in marks:
+        raw_by_subject.setdefault(int(mark["subject_id"]), {})[int(mark["student_id"])] = report_score(dict(mark), report_type)
+    adjusted_by_subject = {
+        subject_id: moderate_class_scores(raw, report_level)
+        for subject_id, raw in raw_by_subject.items()
+    }
     grade_list = grade_rows()
     result_rows = []
     values = []
     missing = 0
     required_score_fields = ("first_score", "second_score") if report_type == "Mid-term Report" else ("first_score", "exam_score")
     incomplete_assessments = 0
+    any_score_entered = False
+    class_marks = []
     for subject in subjects:
         score = scores.get(subject["id"])
+        if score and any(score.get(field) is not None for field in required_score_fields):
+            any_score_entered = True
         if not score or any(score.get(field) is None for field in required_score_fields):
             incomplete_assessments += 1
-        total = report_score(score, report_type)
+        raw_total = report_score(score, report_type)
+        cohort_totals = adjusted_by_subject.get(subject["id"], {})
+        total = cohort_totals.get(int(student_id)) if raw_total is not None else None
         if total is None:
             missing += 1
         else:
             values.append(total)
-        peers = [value for value in peer_scores.get(subject["id"], {}).values() if value is not None]
-        ranked = sorted(peers, reverse=True)
+        peers = list(cohort_totals.values())
+        class_marks.extend(peers)
         position = ""
-        if total is not None and student_id in peer_scores.get(subject["id"], {}):
+        if total is not None:
             position_num = 1 + sum(value > total for value in peers)
             suffix = "th" if 10 <= position_num % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(position_num % 10, "th")
             position = f"{position_num}{suffix}"
         band = grade_for(total, grade_list)
         first = score.get("first_score") if score else None
-        if report_type == "Mid-term Report":
-            second = score.get("second_score") if score else None
-        else:
-            second = score.get("exam_score") if score else None
+        second = (score.get("second_score") if score else None) if report_type == "Mid-term Report" else (score.get("exam_score") if score else None)
         result_rows.append({
             "subject_id": subject["id"], "subject": subject["name"], "first": number_text(first) or "—",
             "second": number_text(second) or "—", "total": number_text(total) or "—",
             "class_average": number_text(sum(peers) / len(peers)) if peers else "—",
             "highest": number_text(max(peers)) if peers else "—", "lowest": number_text(min(peers)) if peers else "—",
             "position": position or "—", "grade": band["letter"] or "—", "remark": band["remark"] or "—",
-            "raw_total": total,
+            "raw_total": raw_total, "adjusted_total": total,
         })
-    class_marks = [mark for marks in peer_scores.values() for mark in marks.values() if mark is not None]
     class_average = sum(class_marks) / len(class_marks) if class_marks else None
     total_score = sum(values) if values else 0
     average = sum(values) / len(values) if values else None
@@ -657,24 +770,22 @@ def report_data(student_id, session, term, report_type):
         "closing_date": db.setting(report_period_setting_key(session, term, "closing_date"), report.get("closing_date", "")),
         "resumption_date": db.setting(report_period_setting_key(session, term, "resumption_date"), report.get("resumption_date", "")),
     }
-    status = "Pending"
-    if values:
-        if incomplete_assessments:
-            status = "Incomplete"
-        else:
-            overall_band = grade_for(average, grade_list)
-            if not overall_band.get("letter"):
-                status = "Review"
-            elif (
-                str(overall_band.get("remark", "")).strip().casefold() in {"fail", "failed"}
-                or str(overall_band.get("letter", "")).strip().casefold() in {"f", "fail"}
-                or (overall_band.get("points") is not None and float(overall_band["points"]) <= 0)
-            ):
-                status = "Fail"
-            else:
-                status = "Pass"
-    class_info = db.one("SELECT * FROM classes WHERE id=?", (student["class_id"],))
-    student["class_teacher"] = dict(class_info)["class_teacher"] if class_info else ""
+    status, status_message = calculate_result_status(values, any_score_entered, incomplete_assessments, grade_list)
+    ratings_count = sum(
+        1 for domain in ratings.values() for rating in domain.values() if rating is not None
+    )
+    report_readiness = {
+        "completed_subjects": len(subjects) - missing,
+        "total_subjects": len(subjects),
+        "ratings_completed": ratings_count,
+        "ratings_total": len(AFFECTIVE_TRAITS) + len(PSYCHOMOTOR_TRAITS),
+        "attendance_complete": report.get("days_present") is not None and report.get("days_open") is not None,
+        "principal_comment_complete": bool(str(report.get("principal_comment") or "").strip()),
+        "closing_date_complete": bool(period_dates["closing_date"]),
+        "resumption_date_complete": bool(period_dates["resumption_date"]),
+        "school_logo_complete": bool(image_uri("logo_image")),
+        "principal_signature_complete": bool(image_uri("principal_signature")),
+    }
     return {
         "student": student, "report": report, "report_id": report_id, "subjects": subjects,
         "score_rows": result_rows, "total_score": number_text(total_score), "maximum_score": len(subjects) * 100,
@@ -682,6 +793,8 @@ def report_data(student_id, session, term, report_type):
         "class_average": number_text(class_average) if class_average is not None else "—",
         "missing_subjects": missing, "ratings": ratings, "school": settings, "grade_keys": grade_list,
         "period_dates": period_dates, "status": status, "incomplete_assessments": incomplete_assessments,
+        "status_message": status_message, "report_readiness": report_readiness,
+        "benchmark": 70 if report_level == "Junior" else 60,
     }
 
 
@@ -713,7 +826,7 @@ def report_sheets_page(user: dict):
     class_id = select_class(key="report_class")
     if class_id is None:
         return
-    roster = students_for_class(class_id)
+    roster = students_for_report_class(class_id, session, term, report_type)
     if not roster:
         st.info("Add a student to this class first.")
         return
@@ -732,16 +845,36 @@ def report_sheets_page(user: dict):
                               format_func=lambda sid: next(f"{item['name']} · {item['admission_no']}" for item in roster if item["id"] == sid),
                               key=f"report_student_{class_id}")
     data = report_data(student_id, session, term, report_type)
+    st.markdown("#### Result status")
+    status_renderers = {
+        "Pass": st.success, "Fail": st.error, "Incomplete": st.warning,
+        "Review": st.warning, "Pending": st.info,
+    }
+    status_renderers.get(data["status"], st.info)(f"**{data['status']}** · {data['status_message']}")
+    st.caption("Pass/Fail follows the adjusted average printed on this report and the current grade keys. With the Junior/Senior benchmark floors, complete reports will normally be Pass under the default grade scale.")
+    readiness = data["report_readiness"]
+    with st.expander("Report preparation checklist", expanded=data["status"] in {"Pending", "Incomplete", "Review"}):
+        st.caption("Cognitive scores and calculations come from saved Score Entry marks. Ratings, attendance and the principal comment require staff input; the app does not invent them.")
+        st.write(f"- Cognitive subject totals: {readiness['completed_subjects']} of {readiness['total_subjects']} complete")
+        st.write(f"- Automatic average, grades, positions and result status: {'Ready' if data['status'] in {'Pass', 'Fail'} else 'Waiting for complete scores'}")
+        st.write(f"- Affective and psychomotor ratings: {readiness['ratings_completed']} of {readiness['ratings_total']} entered")
+        st.write(f"- Attendance: {'Entered' if readiness['attendance_complete'] else 'Needs entry'}")
+        st.write(f"- Principal comment: {'Entered' if readiness['principal_comment_complete'] else 'Needs entry'}")
+        st.write(f"- Closing and resumption dates: {'Both set' if readiness['closing_date_complete'] and readiness['resumption_date_complete'] else 'Check Settings for this session and term'}")
+        st.write(f"- School logo and principal signature: {'Both uploaded' if readiness['school_logo_complete'] and readiness['principal_signature_complete'] else 'Check School Settings'}")
     if data["missing_subjects"]:
         st.warning(f"{data['missing_subjects']} of {len(data['subjects'])} active subject scores are blank for this report. Check completeness before printing.")
-
-    st.caption(f"Automatically calculated result status: **{data['status']}**. It updates when saved scores change; all required marks must be entered for a Pass/Fail status.")
     with st.expander("Edit comments and attendance", expanded=False):
         current = data["report"]
         with st.form(f"report_details_{student_id}_{session}_{term}_{report_type}"):
-            c1, c2 = st.columns(2)
-            present = c1.number_input("Days present", min_value=0, step=1, value=int(current.get("days_present") or 0))
-            opened = c2.number_input("School days open", min_value=0, step=1, value=int(current.get("days_open") or 0))
+            has_attendance = current.get("days_present") is not None or current.get("days_open") is not None
+            record_attendance = st.checkbox("Record attendance", value=has_attendance)
+            if record_attendance:
+                c1, c2 = st.columns(2)
+                present = c1.number_input("Days present", min_value=0, step=1, value=int(current.get("days_present") or 0))
+                opened = c2.number_input("School days open", min_value=0, step=1, value=int(current.get("days_open") or 0))
+            else:
+                present, opened = None, None
             principal_comment = current.get("principal_comment", "")
             if user["role"] == "Administrator":
                 principal_comment = st.text_area("Principal comment", value=principal_comment, height=100)
@@ -749,14 +882,17 @@ def report_sheets_page(user: dict):
                 st.caption("The principal comment is reserved for an administrator.")
             save_details = st.form_submit_button("Save report details", type="primary")
         if save_details:
-            rid = data["report_id"] or db.get_or_create_report(student_id, session, term, report_type)
-            if user["role"] == "Administrator":
-                db.run("UPDATE reports SET days_present=?,days_open=?,principal_comment=? WHERE id=?",
-                       (present, opened, principal_comment.strip(), rid))
+            if present is not None and opened is not None and present > opened:
+                st.error("Days present cannot be greater than school days open.")
             else:
-                db.run("UPDATE reports SET days_present=?,days_open=? WHERE id=?", (present, opened, rid))
-            st.success("Report details saved.")
-            st.rerun()
+                rid = data["report_id"] or db.get_or_create_report(student_id, session, term, report_type)
+                if user["role"] == "Administrator":
+                    db.run("UPDATE reports SET days_present=?,days_open=?,principal_comment=? WHERE id=?",
+                           (present, opened, principal_comment.strip(), rid))
+                else:
+                    db.run("UPDATE reports SET days_present=?,days_open=? WHERE id=?", (present, opened, rid))
+                st.success("Report details saved.")
+                st.rerun()
 
         st.markdown("#### Affective and psychomotor ratings")
         rating_rows = []
@@ -789,57 +925,102 @@ def report_sheets_page(user: dict):
 
 def academic_history_page():
     st.title("Academic History & CGPA")
-    st.caption("CGPA uses saved Term Reports only. Mid-term tests are excluded. Subject credit units and the report grade scale are applied to each recorded term subject.")
-    class_id = select_class(key="history_class", include_inactive=True)
-    if class_id is None:
+    st.caption("This administrator tool calculates an individual student's cumulative GPA from complete SS1–SS3 Term Report subjects. Junior and mid-term results are excluded.")
+    students = [dict(row) for row in db.rows(
+        "SELECT st.id,st.name,st.admission_no,st.active,cl.class_name,cl.arm "
+        "FROM students st JOIN classes cl ON cl.id=st.class_id "
+        "ORDER BY st.name COLLATE NOCASE,st.admission_no COLLATE NOCASE"
+    )]
+    if not students:
+        st.info("There are no student records yet.")
         return
-    roster = students_for_class(class_id)
-    if not roster:
-        st.info("There are no students on this roster yet.")
-        return
-    student_id = st.selectbox("Student", [item["id"] for item in roster], format_func=lambda sid: next(item["name"] for item in roster if item["id"] == sid), key="history_student")
-    marks = db.rows(
-        "SELECT r.session,r.term,r.report_type,sub.name subject,sub.credit,sc.first_score,sc.exam_score,sc.second_score "
-        "FROM reports r JOIN scores sc ON sc.report_id=r.id JOIN subjects sub ON sub.id=sc.subject_id "
-        "WHERE r.student_id=? ORDER BY r.session,r.term,sub.name COLLATE NOCASE", (student_id,)
+    student_id = st.selectbox(
+        "Find a student", [item["id"] for item in students],
+        format_func=lambda sid: next(
+            f"{item['name']} · {item['admission_no']} · {item['class_name']} {item['arm']}" for item in students if item["id"] == sid
+        ), key="history_student",
     )
-    term_marks = []
+    all_marks = [dict(row) for row in db.rows(
+        "SELECT r.id report_id,r.student_id,r.session,r.term,r.report_type,r.class_id_snapshot,"
+        "r.class_level_snapshot,r.class_name_snapshot,sc.subject_id,sub.name subject,sub.credit,"
+        "sc.first_score,sc.second_score,sc.exam_score "
+        "FROM reports r JOIN scores sc ON sc.report_id=r.id JOIN subjects sub ON sub.id=sc.subject_id "
+        "WHERE r.report_type='Term Report'"
+    )]
+    cohorts = {}
+    for item in all_marks:
+        if item["class_level_snapshot"] != "Senior" or senior_class_number(item["class_name_snapshot"]) is None:
+            continue
+        raw = report_score(item, "Term Report")
+        if raw is None:
+            continue
+        cohort_key = (item["class_id_snapshot"], item["session"], item["term"], item["subject_id"])
+        cohorts.setdefault(cohort_key, {})[item["student_id"]] = raw
+    adjusted_cohorts = {key: moderate_class_scores(raw, "Senior") for key, raw in cohorts.items()}
+    adjusted_by_report_subject = {}
+    for item in all_marks:
+        if item["class_level_snapshot"] != "Senior" or senior_class_number(item["class_name_snapshot"]) is None:
+            continue
+        cohort_key = (item["class_id_snapshot"], item["session"], item["term"], item["subject_id"])
+        adjusted = adjusted_cohorts.get(cohort_key, {})
+        if item["student_id"] in adjusted:
+            adjusted_by_report_subject[(item["report_id"], item["subject_id"])] = adjusted[item["student_id"]]
+
     grades = grade_rows()
-    for mark in marks:
-        item = dict(mark)
-        if item["report_type"] != "Term Report":
+    term_marks = []
+    periods_by_level = {1: set(), 2: set(), 3: set()}
+    student_marks = [item for item in all_marks if item["student_id"] == student_id]
+    for item in student_marks:
+        class_number = senior_class_number(item["class_name_snapshot"])
+        score = adjusted_by_report_subject.get((item["report_id"], item["subject_id"]))
+        if class_number is None or score is None:
             continue
-        if item["first_score"] is None or item["exam_score"] is None:
+        periods_by_level[class_number].add((item["session"], item["term"]))
+        band = grade_for(score, grades)
+        if band.get("points") is None:
             continue
-        total = float(item["first_score"]) + float(item["exam_score"])
-        band = grade_for(total, grades)
-        term_marks.append({"Session": item["session"], "Term": item["term"], "Subject": item["subject"],
-                           "Score /100": total, "Grade": band["letter"], "Credit units": item["credit"],
-                           "Grade points": band["points"]})
+        term_marks.append({
+            "Session": item["session"], "Term": item["term"], "Senior class": f"SS{class_number}",
+            "Subject": item["subject"], "Score /100": round(score, 1), "Grade": band["letter"],
+            "Credit units": item["credit"], "Grade points": band["points"],
+        })
+    coverage = {level: len(periods) for level, periods in periods_by_level.items()}
+    covered = sum(min(count, 3) for count in coverage.values())
+    ready = all(count >= 3 for count in coverage.values())
+    st.caption("Senior term coverage: " + " · ".join(f"SS{level}: {min(count, 3)}/3 terms" for level, count in coverage.items()))
+    if ready:
+        st.success("SS1, SS2 and SS3 each have three recorded term periods. Review subject completeness before using this CGPA for an official transcript.")
+    else:
+        st.info(f"Provisional CGPA · {covered}/9 term periods recorded across SS1–SS3. It becomes complete only after three term periods are recorded for each senior class level.")
     if term_marks:
-        frame = pd.DataFrame(term_marks)
+        frame = pd.DataFrame(term_marks).sort_values(["Session", "Term", "Senior class", "Subject"], kind="stable")
         frame["Quality points"] = frame["Credit units"] * frame["Grade points"]
         credits = frame["Credit units"].sum()
         cgpa = frame["Quality points"].sum() / credits if credits else 0
-        total_terms = frame[["Session", "Term"]].drop_duplicates().shape[0]
         c1, c2, c3 = st.columns(3)
         c1.metric("Cumulative GPA", f"{cgpa:.2f} / 5.00")
-        c2.metric("Recorded terms", total_terms)
+        c2.metric("Recorded terms", covered, "of 9 across SS1–SS3")
         c3.metric("Graded subject records", len(frame))
-        st.dataframe(frame.drop(columns=["Quality points"]), hide_index=True, use_container_width=True)
-        st.download_button("Download transcript CSV", frame.drop(columns=["Quality points"]).to_csv(index=False).encode("utf-8-sig"), "student_academic_history.csv", "text/csv")
+        display_frame = frame.drop(columns=["Quality points"])
+        st.dataframe(display_frame, hide_index=True, use_container_width=True)
+        st.download_button("Download transcript CSV", display_frame.to_csv(index=False).encode("utf-8-sig"), "student_academic_history.csv", "text/csv")
     else:
-        st.info("No complete term subject results yet. Once both CAT and Exam are saved for a subject, it will appear here.")
-    midterms = [dict(row) for row in marks if row["report_type"] == "Mid-term Report"]
-    if midterms:
+        st.info("No complete Senior SS1–SS3 term subject results yet. Once both CAT and Exam are saved, a subject appears here.")
+    midterms = db.rows(
+        "SELECT r.session,r.term,sub.name subject,sc.first_score,sc.second_score "
+        "FROM reports r JOIN scores sc ON sc.report_id=r.id JOIN subjects sub ON sub.id=sc.subject_id "
+        "WHERE r.student_id=? AND r.report_type='Mid-term Report' ORDER BY r.session,r.term,sub.name COLLATE NOCASE",
+        (student_id,),
+    )
+    mid = [
+        {"Session": row["session"], "Term": row["term"], "Subject": row["subject"],
+         "Test 1": row["first_score"], "Test 2": row["second_score"],
+         "Total /100": float(row["first_score"]) + float(row["second_score"])}
+        for row in midterms if row["first_score"] is not None and row["second_score"] is not None
+    ]
+    if mid:
         st.subheader("Mid-term records (not counted toward CGPA)")
-        mid = []
-        for row in midterms:
-            if row["first_score"] is not None and row["second_score"] is not None:
-                mid.append({"Session": row["session"], "Term": row["term"], "Subject": row["subject"],
-                            "Test 1": row["first_score"], "Test 2": row["second_score"], "Total /100": row["first_score"] + row["second_score"]})
-        if mid:
-            st.dataframe(pd.DataFrame(mid), hide_index=True, use_container_width=True)
+        st.dataframe(pd.DataFrame(mid), hide_index=True, use_container_width=True)
 
 
 def settings_page(user: dict):
