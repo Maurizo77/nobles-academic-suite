@@ -240,7 +240,7 @@ def calculate_result_status(values, any_score_entered, incomplete_assessments, g
     if not any_score_entered:
         return "Pending", "No assessment marks have been entered yet."
     if incomplete_assessments:
-        return "Incomplete", "Enter both assessment marks for every active subject before finalising this result."
+        return "Incomplete", "A recorded subject is missing an assessment mark. Check the student's saved scores."
     average = sum(values) / len(values) if values else None
     if average is None:
         return "Pending", "No complete subject totals are available yet."
@@ -694,22 +694,23 @@ def report_data(student_id, session, term, report_type):
     for field in ("class_name", "arm", "class_teacher"):
         student[field] = report.get(f"{field}_snapshot") or student.get(field, "")
     student["level"] = report_level
+    required_score_fields = ("first_score", "second_score") if report_type == "Mid-term Report" else ("first_score", "exam_score")
     scores = {}
     if report_id:
-        scores = {int(row["subject_id"]): dict(row) for row in db.rows("SELECT * FROM scores WHERE report_id=?", (report_id,))}
-    subjects = subjects_for_level(report_level)
+        for row in db.rows("SELECT * FROM scores WHERE report_id=?", (report_id,)):
+            if any(row[field] is not None for field in required_score_fields):
+                scores[int(row["subject_id"])] = dict(row)
+    # A student's saved marks determine the subjects on their report, including
+    # subjects archived after the marks were entered.
+    subjects = [dict(row) for row in db.rows(
+        "SELECT sub.* FROM subjects sub JOIN scores sc ON sc.subject_id=sub.id "
+        "WHERE sc.report_id=? ORDER BY sub.name COLLATE NOCASE", (report_id,),
+    ) if int(row["id"]) in scores] if report_id else []
     marks = db.rows(
         "SELECT r.student_id,sc.subject_id,sc.first_score,sc.second_score,sc.exam_score FROM reports r "
         "JOIN scores sc ON sc.report_id=r.id WHERE r.class_id_snapshot=? AND r.session=? AND r.term=? AND r.report_type=?",
         (report_class_id, session, term, report_type),
     ) if report_class_id else []
-    subject_by_id = {int(item["id"]): item for item in subjects}
-    for subject_id in {int(mark["subject_id"]) for mark in marks} | set(scores):
-        if subject_id not in subject_by_id:
-            archived_subject = db.one("SELECT * FROM subjects WHERE id=? AND level=?", (subject_id, report_level))
-            if archived_subject:
-                subject_by_id[subject_id] = dict(archived_subject)
-    subjects = sorted(subject_by_id.values(), key=lambda item: item["name"].casefold())
     raw_by_subject = {}
     for mark in marks:
         raw_by_subject.setdefault(int(mark["subject_id"]), {})[int(mark["student_id"])] = report_score(dict(mark), report_type)
@@ -721,10 +722,9 @@ def report_data(student_id, session, term, report_type):
     result_rows = []
     values = []
     missing = 0
-    required_score_fields = ("first_score", "second_score") if report_type == "Mid-term Report" else ("first_score", "exam_score")
     incomplete_assessments = 0
     any_score_entered = False
-    class_marks = []
+    class_marks = [value for totals in adjusted_by_subject.values() for value in totals.values()]
     for subject in subjects:
         score = scores.get(subject["id"])
         if score and any(score.get(field) is not None for field in required_score_fields):
@@ -739,7 +739,6 @@ def report_data(student_id, session, term, report_type):
         else:
             values.append(total)
         peers = list(cohort_totals.values())
-        class_marks.extend(peers)
         position = ""
         if total is not None:
             position_num = 1 + sum(value > total for value in peers)
@@ -838,7 +837,7 @@ def report_sheets_page(user: dict):
                 batch_payloads = [report_payload(item, session, term, report_type) for item in batch_data]
             incomplete = sum(item["missing_subjects"] > 0 for item in batch_data)
             if incomplete:
-                st.warning(f"{incomplete} report(s) have blank subject scores. Blank entries will appear as dashes in the PDF.")
+                st.warning(f"{incomplete} report(s) have a recorded subject with a missing assessment mark. Check those scores before printing.")
             components.html(render_report_batch(batch_payloads), height=900, scrolling=True)
 
     student_id = st.selectbox("Student", [item["id"] for item in roster],
@@ -863,7 +862,9 @@ def report_sheets_page(user: dict):
         st.write(f"- Closing and resumption dates: {'Both set' if readiness['closing_date_complete'] and readiness['resumption_date_complete'] else 'Check Settings for this session and term'}")
         st.write(f"- School logo and principal signature: {'Both uploaded' if readiness['school_logo_complete'] and readiness['principal_signature_complete'] else 'Check School Settings'}")
     if data["missing_subjects"]:
-        st.warning(f"{data['missing_subjects']} of {len(data['subjects'])} active subject scores are blank for this report. Check completeness before printing.")
+        st.warning(f"{data['missing_subjects']} recorded subject(s) have a missing assessment mark. Check the student's saved scores before printing.")
+    elif not data["subjects"]:
+        st.info("No subjects have been recorded for this student in this report period. Add marks in Score Entry to include them here.")
     with st.expander("Edit comments and attendance", expanded=False):
         current = data["report"]
         with st.form(f"report_details_{student_id}_{session}_{term}_{report_type}"):

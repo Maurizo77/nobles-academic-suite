@@ -38,7 +38,7 @@ def render_report(data: dict) -> str:
             "</tr>"
         )
     if not score_rows:
-        score_rows.append("<tr><td colspan='10' class='empty'>No subjects have been entered for this class.</td></tr>")
+        score_rows.append("<tr><td colspan='10' class='empty'>No subjects have been recorded for this student.</td></tr>")
 
     domains = []
     for domain, traits in data["ratings"].items():
@@ -57,7 +57,8 @@ def render_report(data: dict) -> str:
     if details.get("days_present") is not None or details.get("days_open") is not None:
         attendance = f"{_e(details.get('days_present'))} / {_e(details.get('days_open'))} days"
     missing = int(data.get("missing_subjects", 0))
-    completion = "Complete" if missing == 0 else f"{missing} subject score(s) still blank"
+    completion = ("No scores entered" if not data["score_rows"] else
+                  "Complete" if missing == 0 else f"{missing} recorded subject(s) need a mark")
     class_arm = " ".join(x for x in (student.get("class_name", ""), student.get("arm", "")) if x)
     return f"""<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
