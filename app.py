@@ -15,6 +15,8 @@ import streamlit.components.v1 as components
 
 import auth
 import database as db
+import score_transfer
+from assessment_rules import AFFECTIVE_TRAITS, PSYCHOMOTOR_TRAITS, moderate_class_scores
 from principal_comments import automatic_principal_comment
 from reporting import render_report, render_report_batch
 
@@ -24,16 +26,6 @@ DEVELOPER = "ENGR Maurizo"
 DEFAULT_SESSION = "2026/2027"
 TERMS = ["First Term", "Second Term", "Third Term"]
 REPORT_TYPES = ["Term Report", "Mid-term Report"]
-AFFECTIVE_TRAITS = [
-    "Attendance in Class", "Initiative", "Honesty", "Organisational Ability", "Neatness",
-    "Politeness", "Spirit of Cooperation", "Perseverance", "Sociability",
-    "Sense of Responsibility", "Self Control", "Punctuality", "Leadership Role",
-    "Obedience", "Creativity",
-]
-PSYCHOMOTOR_TRAITS = [
-    "Indoor Games", "Outdoor Games", "Handling of Tools", "Handwriting",
-    "Communication Skills", "Painting and Drawing", "Entertainment Skills",
-]
 
 st.set_page_config(page_title=f"{APP_TITLE} by {DEVELOPER}", page_icon="🎓", layout="wide", initial_sidebar_state="expanded")
 try:
@@ -257,27 +249,6 @@ def calculate_result_status(values, any_score_entered, incomplete_assessments, g
     return "Pass", f"The adjusted student average is {number_text(average)}%, within a passing grade band."
 
 
-def moderate_class_scores(raw_scores, level):
-    """Apply the school's benchmark rule to complete raw totals for one class/subject."""
-    complete = {int(student_id): float(score) for student_id, score in raw_scores.items() if score is not None}
-    if not complete:
-        return {}
-    benchmark = 70.0 if level == "Junior" else 60.0
-    lowest = min(complete.values())
-    gap = max(0.0, benchmark - lowest)
-    increment = gap / 10.0
-    adjusted = {}
-    for student_id, raw in complete.items():
-        if raw == lowest and gap > 0:
-            value = benchmark
-        elif gap > 0:
-            value = max(benchmark, raw + increment)
-        else:
-            value = raw
-        adjusted[student_id] = min(100.0, value)
-    return adjusted
-
-
 def senior_class_number(class_name):
     match = re.match(r"^\s*SSS?\s*([1-3])(?:\D|$)", str(class_name or ""), re.IGNORECASE)
     return int(match.group(1)) if match else None
@@ -486,7 +457,7 @@ def classes_students_page():
         uploaded = st.file_uploader("Choose student roster CSV", type=["csv"], key="roster_upload")
         if uploaded:
             try:
-                import_frame = pd.read_csv(uploaded).fillna("")
+                import_frame = pd.read_csv(uploaded, dtype=str, keep_default_na=False)
                 st.dataframe(import_frame.head(20), hide_index=True, use_container_width=True)
                 if st.button("Import roster", type="primary"):
                     columns = {str(column).strip().casefold(): column for column in import_frame.columns}
@@ -530,10 +501,29 @@ def classes_students_page():
             except Exception as err:
                 st.error(f"Could not read this CSV: {err}")
         st.divider()
-        if st.button("Prepare whole-school roster export"):
-            roster = db.rows("SELECT st.admission_no,st.name,st.sex,cl.level,cl.class_name,cl.arm,cl.class_teacher,st.active FROM students st JOIN classes cl ON cl.id=st.class_id ORDER BY cl.level,cl.class_name,cl.arm,st.name COLLATE NOCASE")
+        st.subheader("Export a class roster")
+        export_class_id = select_class("Class and arm to export", key="roster_export_class")
+        if export_class_id is not None:
+            roster = db.rows(
+                "SELECT st.admission_no,st.name,st.sex,cl.level,cl.class_name,cl.arm,cl.class_teacher "
+                "FROM students st JOIN classes cl ON cl.id=st.class_id WHERE st.active=1 AND cl.active=1 AND cl.id=? "
+                "ORDER BY st.name COLLATE NOCASE,st.admission_no", (export_class_id,),
+            )
             if roster:
-                st.download_button("Download roster CSV", pd.DataFrame([dict(r) for r in roster]).to_csv(index=False).encode("utf-8-sig"), "nobles_whole_school_roster.csv", "text/csv")
+                roster_frame = pd.DataFrame([dict(r) for r in roster]).rename(columns={
+                    "admission_no": "Admission No", "name": "Full Name", "sex": "Sex", "level": "Level",
+                    "class_name": "Class", "arm": "Arm", "class_teacher": "Class Teacher",
+                })
+                st.download_button("Download class roster CSV", roster_frame.to_csv(index=False).encode("utf-8-sig"),
+                                   "nobles_class_roster.csv", "text/csv", key="download_class_roster")
+        if st.button("Prepare active school roster export"):
+            roster = db.rows("SELECT st.admission_no,st.name,st.sex,cl.level,cl.class_name,cl.arm,cl.class_teacher FROM students st JOIN classes cl ON cl.id=st.class_id WHERE st.active=1 AND cl.active=1 ORDER BY cl.level,cl.class_name,cl.arm,st.name COLLATE NOCASE")
+            if roster:
+                roster_frame = pd.DataFrame([dict(r) for r in roster]).rename(columns={
+                    "admission_no": "Admission No", "name": "Full Name", "sex": "Sex", "level": "Level",
+                    "class_name": "Class", "arm": "Arm", "class_teacher": "Class Teacher",
+                })
+                st.download_button("Download roster CSV", roster_frame.to_csv(index=False).encode("utf-8-sig"), "nobles_school_roster.csv", "text/csv")
             else:
                 st.info("There are no students to export yet.")
 
@@ -672,12 +662,55 @@ def score_entry_page():
         else:
             try:
                 db.save_score_batch(class_id, subject_id, session, term, report_type, values)
+                st.session_state.pop(f"class_transfer_{class_id}_{session}_{term}_{report_type}", None)
                 st.success(f"Saved all {len(values)} score row(s). You can edit them and save again if you spot a typing mistake.")
                 st.rerun()
             except (ValueError, sqlite3.Error) as err:
                 st.error(f"No score rows in this save were committed. Reload the page and check the database connection: {err}")
     entered = sum(1 for item in rows if item["Raw total /100"] is not None and not pd.isna(item["Raw total /100"]))
     st.caption(f"{entered} of {len(students)} students have both assessment marks saved for this subject and report period.")
+    with st.expander("Export saved class results"):
+        st.caption("Save your score and rating changes first. This file includes all saved subjects and domain ratings for the selected class and period.")
+        st.warning("The download contains student information. Keep it private and send it only to the school administrator.")
+        transfer_key = f"class_transfer_{class_id}_{session}_{term}_{report_type}"
+        if st.button("Prepare class results file", key=f"prepare_{transfer_key}"):
+            try:
+                st.session_state[transfer_key] = json.dumps(
+                    score_transfer.export_class(class_id, session, term, report_type), ensure_ascii=False, allow_nan=False,
+                ).encode("utf-8")
+            except (ValueError, sqlite3.Error) as err:
+                st.session_state.pop(transfer_key, None)
+                st.error(str(err))
+        if transfer_key in st.session_state:
+            st.download_button("Download class results file", st.session_state[transfer_key], "nobles_class_results.json", "application/json", key=f"download_{transfer_key}")
+            st.caption("Prepare the file again after making any further changes, including ratings.")
+
+
+def score_transfers_page():
+    st.title("Score Transfers")
+    st.caption("Import a teacher's saved class results into this installation. The class, students and subjects must already exist here.")
+    uploaded = st.file_uploader("Choose a Nobles class results file", type=["json"], key="class_results_import")
+    if not uploaded:
+        st.info("Teachers can download the file from Score Entry after saving their work.")
+        return
+    try:
+        payload = score_transfer.read_transfer(uploaded.getvalue())
+        counts = score_transfer.import_class(payload)
+        cls = payload["class"]
+        st.write(f"**{cls['level']} · {cls['name']} {cls.get('arm', '')} · {payload['session']} · {payload['term']} · {payload['report_type']}**")
+        st.write(f"{counts['students']} student(s), {counts['scores']} subject score row(s), {counts['ratings']} domain rating(s).")
+        replace = False
+        if counts["conflicts"]:
+            st.warning(f"{counts['conflicts']} saved score or rating row(s) differ. Review the file before replacing anything.")
+            st.dataframe(pd.DataFrame(counts["conflict_details"]), hide_index=True, use_container_width=True)
+            if counts["conflicts"] > len(counts["conflict_details"]):
+                st.caption("Showing the first 100 differing rows.")
+            replace = st.checkbox("Replace the differing saved marks and ratings with this file")
+        if st.button("Import class results", type="primary", disabled=bool(counts["conflicts"] and not replace)):
+            result = score_transfer.import_class(payload, apply=True, replace=replace)
+            st.success(f"Imported results for {result['students']} student(s). Open Report Sheets to review and print.")
+    except (ValueError, sqlite3.Error) as err:
+        st.error(f"Could not import this file. No changes were saved. {err}")
 
 
 def skills_ratings_page():
@@ -1270,7 +1303,7 @@ def main(user: dict):
     if user["role"] == "Administrator":
         pages = [
             "Dashboard", "Classes & Students", "Subjects", "Score Entry", "Affective & Psychomotor",
-            "Report Sheets", "Academic History & CGPA", "Staff Accounts", "Settings & Backup",
+            "Score Transfers", "Report Sheets", "Academic History & CGPA", "Staff Accounts", "Settings & Backup",
         ]
     else:
         # Teachers can enter academic marks and observed skills.
@@ -1293,6 +1326,8 @@ def main(user: dict):
         score_entry_page()
     elif page == "Affective & Psychomotor":
         skills_ratings_page()
+    elif page == "Score Transfers" and user["role"] == "Administrator":
+        score_transfers_page()
     elif page == "Report Sheets":
         if user["role"] == "Administrator":
             report_sheets_page(user)

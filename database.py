@@ -5,6 +5,8 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
+from assessment_rules import validate_scores
+
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
@@ -80,9 +82,19 @@ DEFAULT_SETTINGS = {
 }
 
 
+class SchoolConnection(sqlite3.Connection):
+    """Commit or roll back the transaction and always release the file handle."""
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self.close()
+
+
 def connect() -> sqlite3.Connection:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn = sqlite3.connect(DB_PATH, timeout=30, factory=SchoolConnection)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 30000")
@@ -147,8 +159,6 @@ def init_db() -> None:
                 class_name_snapshot TEXT NOT NULL DEFAULT '',
                 class_arm_snapshot TEXT NOT NULL DEFAULT '',
                 class_teacher_snapshot TEXT NOT NULL DEFAULT '',
-                class_teacher_comment TEXT NOT NULL DEFAULT '',
-                academic_manager_comment TEXT NOT NULL DEFAULT '',
                 principal_comment TEXT NOT NULL DEFAULT '',
                 days_present INTEGER,
                 days_open INTEGER,
@@ -436,6 +446,7 @@ def save_score_batch(class_id: int, subject_id: int, session: str, term: str,
             raise ValueError("The subject does not belong to the selected class level. Reload and select it again.")
 
         for student_id, first, second, exam in score_rows:
+            validate_scores(report_type, first, second, exam)
             student = conn.execute(
                 "SELECT id FROM students WHERE id=? AND class_id=? AND active=1",
                 (student_id, class_id),

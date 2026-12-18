@@ -1,0 +1,57 @@
+"""Shared assessment limits and report rating fields."""
+
+import math
+
+
+AFFECTIVE_TRAITS = [
+    "Attendance in Class", "Initiative", "Honesty", "Organisational Ability", "Neatness",
+    "Politeness", "Spirit of Cooperation", "Perseverance", "Sociability",
+    "Sense of Responsibility", "Self Control", "Punctuality", "Leadership Role",
+    "Obedience", "Creativity",
+]
+PSYCHOMOTOR_TRAITS = [
+    "Indoor Games", "Outdoor Games", "Handling of Tools", "Handwriting",
+    "Communication Skills", "Painting and Drawing", "Entertainment Skills",
+]
+DOMAIN_TRAITS = {"Affective": AFFECTIVE_TRAITS, "Psychomotor": PSYCHOMOTOR_TRAITS}
+
+
+def validate_scores(report_type, first, second, exam):
+    """Validate raw marks before saving or importing. Blank marks remain editable."""
+    if report_type == "Term Report":
+        limits = (("CAT", first, 30), ("Exams", exam, 70))
+        unused = second
+    elif report_type == "Mid-term Report":
+        limits = (("Test 1", first, 50), ("Test 2", second, 50))
+        unused = exam
+    else:
+        raise ValueError("Choose a valid report type.")
+    if unused is not None:
+        raise ValueError("This report type contains an unexpected assessment mark.")
+    for label, value, maximum in limits:
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, (int, float))
+            or not 0 <= value <= maximum or not math.isfinite(value)
+        ):
+            raise ValueError(f"{label} must be a number from 0 to {maximum}.")
+
+
+def moderate_class_scores(raw_scores, level):
+    """Apply the school's benchmark rule to complete totals for one class and subject."""
+    complete = {int(student_id): float(score) for student_id, score in raw_scores.items() if score is not None}
+    if not complete:
+        return {}
+    benchmark = 70.0 if level == "Junior" else 60.0
+    lowest = min(complete.values())
+    gap = max(0.0, benchmark - lowest)
+    increment = gap / 10.0
+    adjusted = {}
+    for student_id, raw in complete.items():
+        if raw == lowest and gap > 0:
+            value = benchmark
+        elif gap > 0:
+            value = max(benchmark, raw + increment)
+        else:
+            value = raw
+        adjusted[student_id] = min(100.0, value)
+    return adjusted
