@@ -107,6 +107,13 @@ class CloudBridgeTests(unittest.TestCase):
         self.assertEqual(db.one("SELECT sex FROM students WHERE admission_no='001'")[0], "Female")
         self.assertEqual(db.one("SELECT COUNT(*) FROM subjects WHERE active=1")[0], 2)
 
+    def test_connection_probe_uses_only_synthetic_data(self):
+        store.test_connection()
+        probes = self.list("connection-test:")
+        self.assertEqual(len(probes), 1)
+        self.assertEqual(probes[0]["payload"], {"kind": "connection_test", "state": "complete"})
+        self.assertEqual(probes[0]["revision"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

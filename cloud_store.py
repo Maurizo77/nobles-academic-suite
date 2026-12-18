@@ -5,6 +5,7 @@ import re
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
 
 class CloudError(ValueError):
@@ -77,3 +78,13 @@ def put_document(key, payload, expected):
     if revision is None:
         raise CloudConflict("This record changed elsewhere. Reload the latest version before saving.")
     return int(revision)
+
+
+def test_connection():
+    """Verify a private write, read and revision update without student data."""
+    key = "connection-test:" + uuid4().hex
+    revision = put_document(key, {"kind": "connection_test", "state": "written"}, 0)
+    document = get_document(key)
+    if not document or document["revision"] != revision or document["payload"].get("state") != "written":
+        raise CloudError("Supabase did not return the test record as expected.")
+    put_document(key, {"kind": "connection_test", "state": "complete"}, revision)

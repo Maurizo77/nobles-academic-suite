@@ -796,6 +796,12 @@ def cloud_sync_page():
         st.caption("Use mode online in Streamlit Secrets and local on the laptop. Never put the secret key in GitHub or send it in chat.")
         return
     st.success("Connected to the dedicated Nobles Supabase project.")
+    if st.button("Test connection with sample data"):
+        try:
+            cloud_store.test_connection()
+            st.success("Supabase write, read and update succeeded with a synthetic test record.")
+        except ValueError as err:
+            st.error(str(err))
     if mode == "online":
         st.caption("Saved teacher scores and ratings are sent to the cloud. The laptop imports them while the administrator app is open.")
         try:
