@@ -15,6 +15,7 @@ import streamlit.components.v1 as components
 
 import auth
 import database as db
+from principal_comments import automatic_principal_comment
 from reporting import render_report, render_report_batch
 
 
@@ -850,6 +851,7 @@ def report_data(student_id, session, term, report_type):
         "resumption_date": db.setting(report_period_setting_key(session, term, "resumption_date"), report.get("resumption_date", "")),
     }
     status, status_message = calculate_result_status(values, any_score_entered, incomplete_assessments, grade_list)
+    auto_comment = automatic_principal_comment(average, status, result_rows)
     ratings_count = sum(
         1 for domain in ratings.values() for rating in domain.values() if rating is not None
     )
@@ -859,7 +861,7 @@ def report_data(student_id, session, term, report_type):
         "ratings_completed": ratings_count,
         "ratings_total": len(AFFECTIVE_TRAITS) + len(PSYCHOMOTOR_TRAITS),
         "attendance_complete": report.get("days_present") is not None and report.get("days_open") is not None,
-        "principal_comment_complete": bool(str(report.get("principal_comment") or "").strip()),
+        "principal_comment_complete": bool(str(report.get("principal_comment") or "").strip() or auto_comment),
         "closing_date_complete": bool(period_dates["closing_date"]),
         "resumption_date_complete": bool(period_dates["resumption_date"]),
         "school_logo_complete": bool(image_uri("logo_image")),
@@ -873,6 +875,7 @@ def report_data(student_id, session, term, report_type):
         "missing_subjects": missing, "ratings": ratings, "school": settings, "grade_keys": grade_list,
         "period_dates": period_dates, "status": status, "incomplete_assessments": incomplete_assessments,
         "status_message": status_message, "report_readiness": report_readiness,
+        "auto_principal_comment": auto_comment,
         "benchmark": 70 if report_level == "Junior" else 60,
     }
 
@@ -883,6 +886,7 @@ def report_payload(data, session, term, report_type):
         "details": {
             **data["report"], **data["period_dates"], "session": session, "term": term,
             "promotion_status": data["status"],
+            "principal_comment": str(data["report"].get("principal_comment") or "").strip() or data["auto_principal_comment"],
         },
         "report_type": report_type, "score_rows": data["score_rows"],
         "total_score": data["total_score"], "maximum_score": data["maximum_score"],
@@ -933,12 +937,13 @@ def report_sheets_page(user: dict):
     st.caption("Pass/Fail follows the adjusted average printed on this report and the current grade keys. With the Junior/Senior benchmark floors, complete reports will normally be Pass under the default grade scale.")
     readiness = data["report_readiness"]
     with st.expander("Report preparation checklist", expanded=data["status"] in {"Pending", "Incomplete", "Review"}):
-        st.caption("Cognitive scores and calculations come from saved Score Entry marks. Ratings, attendance and the principal comment require staff input; the app does not invent them.")
+        st.caption("Cognitive results and the default principal comment come from saved scores. Ratings and attendance require staff input.")
         st.write(f"- Cognitive subject totals: {readiness['completed_subjects']} of {readiness['total_subjects']} complete")
         st.write(f"- Automatic average, grades, positions and result status: {'Ready' if data['status'] in {'Pass', 'Fail'} else 'Waiting for complete scores'}")
         st.write(f"- Affective and psychomotor ratings: {readiness['ratings_completed']} of {readiness['ratings_total']} entered")
         st.write(f"- Attendance: {'Entered' if readiness['attendance_complete'] else 'Needs entry'}")
-        st.write(f"- Principal comment: {'Entered' if readiness['principal_comment_complete'] else 'Needs entry'}")
+        comment_mode = 'Custom comment' if str(data['report'].get('principal_comment') or '').strip() else 'Automatic' if data['auto_principal_comment'] else 'Waiting for complete scores'
+        st.write(f"- Principal comment: {comment_mode}")
         st.write(f"- Closing and resumption dates: {'Both set' if readiness['closing_date_complete'] and readiness['resumption_date_complete'] else 'Check Settings for this session and term'}")
         st.write(f"- School logo and principal signature: {'Both uploaded' if readiness['school_logo_complete'] and readiness['principal_signature_complete'] else 'Check School Settings'}")
     if data["missing_subjects"]:
@@ -958,7 +963,14 @@ def report_sheets_page(user: dict):
                 present, opened = None, None
             principal_comment = current.get("principal_comment", "")
             if user["role"] == "Administrator":
-                principal_comment = st.text_area("Principal comment", value=principal_comment, height=100)
+                if data["auto_principal_comment"]:
+                    st.caption(f"Automatic comment: {data['auto_principal_comment']}")
+                else:
+                    st.caption("An automatic comment appears when all recorded scores are complete.")
+                principal_comment = st.text_area(
+                    "Custom principal comment (optional)", value=principal_comment or "", height=100,
+                    placeholder="Leave blank to use the automatic comment.",
+                )
             else:
                 st.caption("The principal comment is reserved for an administrator.")
             save_details = st.form_submit_button("Save report details", type="primary")
