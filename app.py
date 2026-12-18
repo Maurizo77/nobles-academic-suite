@@ -4,6 +4,7 @@ import base64
 import io
 import json
 import logging
+import os
 import re
 import sqlite3
 from datetime import date
@@ -16,6 +17,9 @@ import streamlit.components.v1 as components
 import auth
 import database as db
 import score_transfer
+import cloud_bridge
+import cloud_store
+import local_vault
 from assessment_rules import AFFECTIVE_TRAITS, PSYCHOMOTOR_TRAITS, moderate_class_scores
 from principal_comments import automatic_principal_comment
 from reporting import render_report, render_report_batch
@@ -29,11 +33,25 @@ REPORT_TYPES = ["Term Report", "Mid-term Report"]
 
 st.set_page_config(page_title=f"{APP_TITLE} by {DEVELOPER}", page_icon="🎓", layout="wide", initial_sidebar_state="expanded")
 try:
+    sync_config = dict(st.secrets.get("nobles_sync", {}))
+except Exception:
+    sync_config = {}
+if os.getenv("NOBLES_SYNC_MODE"):
+    sync_config = {"mode": os.getenv("NOBLES_SYNC_MODE"), "url": os.getenv("NOBLES_SYNC_URL", ""),
+                   "secret_key": os.getenv("NOBLES_SYNC_SECRET_KEY", "")}
+try:
+    cloud_store.configure(sync_config)
     db.init_db()
-except (sqlite3.Error, OSError):
+    if not cloud_store.mode():
+        laptop_config = local_vault.read_connection()
+        if laptop_config:
+            cloud_store.configure(laptop_config)
+    if cloud_store.mode() == "online":
+        cloud_bridge.prepare_online()
+except (sqlite3.Error, OSError, ValueError) as err:
     logging.exception("The Nobles Academic database could not be opened during startup.")
     st.title(APP_TITLE)
-    st.error("The school database could not be opened. Close another copy of the app, check available disk space, then restore the latest database backup from Settings if needed.")
+    st.error(f"The school database or cloud connection could not be opened. {err}")
     st.stop()
 
 st.markdown(
@@ -606,6 +624,18 @@ def score_entry_page():
                               format_func=lambda sid: next(item["name"] for item in subjects if item["id"] == sid),
                               key="scores_subject")
     subject = next(item for item in subjects if item["id"] == subject_id)
+    cloud_revision_key = None
+    if cloud_store.mode() == "online":
+        cloud_revision_key = "cloud_revision_" + cloud_bridge.score_key(class_id, subject_id, session, term, report_type)
+        reload_cloud = st.button("Reload latest online scores", key=f"reload_{cloud_revision_key}")
+        if reload_cloud or cloud_revision_key not in st.session_state:
+            try:
+                revision, cloud_values = cloud_bridge.load_online_scores(class_id, subject_id, session, term, report_type)
+                st.session_state[cloud_revision_key] = revision
+                st.session_state["values_" + cloud_revision_key] = cloud_values
+            except ValueError as err:
+                st.error(str(err))
+                return
     first_label, first_max, second_label, second_max = ("Test 1", 50, "Test 2", 50) if report_type == "Mid-term Report" else ("CAT", 30, "Exams", 70)
     st.caption(f"{class_label(cls)} · {subject['name']} · {session} · {term} · {report_type}")
     benchmark = 70 if cls["level"] == "Junior" else 60
@@ -618,6 +648,8 @@ def score_entry_page():
         (class_id, subject_id, session, term, report_type),
     ):
         score_by_student[int(row["student_id"])] = dict(row)
+    if cloud_revision_key:
+        score_by_student = st.session_state.get("values_" + cloud_revision_key, {})
     rows = []
     for student in students:
         old = score_by_student.get(student["id"], {})
@@ -632,7 +664,7 @@ def score_entry_page():
     with st.form("score_entry_form"):
         edited = st.data_editor(
             frame, hide_index=True, use_container_width=True, height=min(660, 44 + 36 * max(len(frame), 1)),
-            key=f"score_grid_{class_id}_{subject_id}_{report_type}_{term}_{session}",
+            key=f"score_grid_{class_id}_{subject_id}_{report_type}_{term}_{session}_{st.session_state.get(cloud_revision_key, '') if cloud_revision_key else ''}",
             column_config={
                 "_student_id": None,
                 "Admission No.": st.column_config.TextColumn(disabled=True),
@@ -661,29 +693,38 @@ def score_entry_page():
             st.error("Please correct these values: " + " ".join(invalid[:5]))
         else:
             try:
-                db.save_score_batch(class_id, subject_id, session, term, report_type, values)
+                if cloud_revision_key:
+                    st.session_state[cloud_revision_key] = cloud_bridge.save_online_scores(
+                        class_id, subject_id, session, term, report_type, values, st.session_state[cloud_revision_key])
+                    st.session_state["values_" + cloud_revision_key] = {
+                        sid: {"first_score": first, "second_score": second, "exam_score": exam}
+                        for sid, first, second, exam in values if any(v is not None for v in (first, second, exam))
+                    }
+                else:
+                    db.save_score_batch(class_id, subject_id, session, term, report_type, values)
                 st.session_state.pop(f"class_transfer_{class_id}_{session}_{term}_{report_type}", None)
                 st.success(f"Saved all {len(values)} score row(s). You can edit them and save again if you spot a typing mistake.")
                 st.rerun()
             except (ValueError, sqlite3.Error) as err:
-                st.error(f"No score rows in this save were committed. Reload the page and check the database connection: {err}")
+                st.error(f"Scores could not be confirmed as saved. Reload the latest scores before retrying. {err}")
     entered = sum(1 for item in rows if item["Raw total /100"] is not None and not pd.isna(item["Raw total /100"]))
     st.caption(f"{entered} of {len(students)} students have both assessment marks saved for this subject and report period.")
-    with st.expander("Export saved class results"):
-        st.caption("Save your score and rating changes first. This file includes all saved subjects and domain ratings for the selected class and period.")
-        st.warning("The download contains student information. Keep it private and send it only to the school administrator.")
-        transfer_key = f"class_transfer_{class_id}_{session}_{term}_{report_type}"
-        if st.button("Prepare class results file", key=f"prepare_{transfer_key}"):
-            try:
-                st.session_state[transfer_key] = json.dumps(
-                    score_transfer.export_class(class_id, session, term, report_type), ensure_ascii=False, allow_nan=False,
-                ).encode("utf-8")
-            except (ValueError, sqlite3.Error) as err:
-                st.session_state.pop(transfer_key, None)
-                st.error(str(err))
-        if transfer_key in st.session_state:
-            st.download_button("Download class results file", st.session_state[transfer_key], "nobles_class_results.json", "application/json", key=f"download_{transfer_key}")
-            st.caption("Prepare the file again after making any further changes, including ratings.")
+    if cloud_store.mode() != "online":
+        with st.expander("Export saved class results"):
+            st.caption("Save your score and rating changes first. This file includes all saved subjects and domain ratings for the selected class and period.")
+            st.warning("The download contains student information. Keep it private and send it only to the school administrator.")
+            transfer_key = f"class_transfer_{class_id}_{session}_{term}_{report_type}"
+            if st.button("Prepare class results file", key=f"prepare_{transfer_key}"):
+                try:
+                    st.session_state[transfer_key] = json.dumps(
+                        score_transfer.export_class(class_id, session, term, report_type), ensure_ascii=False, allow_nan=False,
+                    ).encode("utf-8")
+                except (ValueError, sqlite3.Error) as err:
+                    st.session_state.pop(transfer_key, None)
+                    st.error(str(err))
+            if transfer_key in st.session_state:
+                st.download_button("Download class results file", st.session_state[transfer_key], "nobles_class_results.json", "application/json", key=f"download_{transfer_key}")
+                st.caption("Prepare the file again after making any further changes, including ratings.")
 
 
 def score_transfers_page():
@@ -713,6 +754,105 @@ def score_transfers_page():
         st.error(f"Could not import this file. No changes were saved. {err}")
 
 
+@st.fragment(run_every="30s")
+def local_cloud_watch():
+    """Keep the open administrator laptop app up to date."""
+    try:
+        count, errors = cloud_bridge.sync_downloads()
+        if count:
+            st.success(f"Received {count} online submission(s) on this laptop.")
+            if st.button("Refresh current view", key="refresh_after_sync"):
+                st.rerun()
+        if errors:
+            st.warning(f"Cloud Sync needs review for {len(errors)} submission(s). Open Cloud Sync.")
+        else:
+            st.caption("Cloud Sync checked")
+    except ValueError as err:
+        st.warning(f"Cloud Sync unavailable. {err}")
+
+
+def cloud_sync_page():
+    st.title("Cloud Sync")
+    mode = cloud_store.mode()
+    if not mode:
+        st.info("Automatic sync is not connected on this installation yet. Configure the dedicated Nobles Supabase project in the protected app secrets first.")
+        if os.name == "nt":
+            with st.form("connect_laptop_supabase"):
+                url = st.text_input("Supabase project URL", placeholder="https://your-project.supabase.co")
+                key = st.text_input("Supabase server secret key", type="password")
+                submitted = st.form_submit_button("Save connection in Windows Credential Manager", type="primary")
+            if submitted:
+                try:
+                    cloud_store.configure({"mode": "local", "url": url.strip(), "secret_key": key.strip()})
+                    cloud_store.get_document("catalog")
+                    local_vault.save_connection(url.strip(), key.strip())
+                    st.success("Connection saved securely on this laptop.")
+                    st.rerun()
+                except ValueError as err:
+                    cloud_store.configure({})
+                    st.error(str(err))
+            st.caption("Enter the server key yourself. It is saved in Windows Credential Manager for this Windows account.")
+        st.code('[nobles_sync]\nmode = "local"\nurl = "https://YOUR_PROJECT.supabase.co"\nsecret_key = "YOUR_SERVER_SECRET_KEY"', language="toml")
+        st.caption("Use mode online in Streamlit Secrets and local on the laptop. Never put the secret key in GitHub or send it in chat.")
+        return
+    st.success("Connected to the dedicated Nobles Supabase project.")
+    if mode == "online":
+        st.caption("Saved teacher scores and ratings are sent to the cloud. The laptop imports them while the administrator app is open.")
+        try:
+            if not cloud_store.get_document("staff"):
+                st.warning("Online staff accounts need secure storage before additional accounts can be created.")
+                consent = st.checkbox("I authorize storing online staff usernames, roles and salted password hashes in the Nobles Supabase project.")
+                if st.button("Enable online staff storage", disabled=not consent):
+                    cloud_bridge.enable_staff_storage()
+                    st.success("Online staff storage enabled.")
+                    st.rerun()
+        except ValueError as err:
+            st.error(str(err))
+    else:
+        st.caption("Keep this administrator app open and connected to the internet to receive teacher submissions automatically.")
+        if st.button("Check for submissions now"):
+            try:
+                count, errors = cloud_bridge.sync_downloads()
+                st.success(f"Received {count} submission(s).")
+                for error in errors:
+                    st.warning(error["message"])
+            except ValueError as err:
+                st.error(str(err))
+    st.subheader("Publish the school roster")
+    st.caption("Publishing sends active student names, admission numbers, sex, class and arm, class teacher names and the subject list to the Nobles Supabase project. It replaces the cloud roster snapshot.")
+    try:
+        current = cloud_store.get_document("catalog")
+        revision = current["revision"] if current else 0
+        consent = st.checkbox("I authorize publishing this school roster to the Nobles Supabase project.")
+        if current:
+            st.warning("A cloud roster already exists. Check that this installation contains all intended classes and students before replacing it.")
+        if st.button("Publish current school roster", disabled=not consent):
+            cloud_bridge.publish_catalog(revision)
+            st.success("School roster published.")
+            st.rerun()
+        if mode == "local":
+            pending = cloud_store.list_documents("score:", "scores") + cloud_store.list_documents("rating:", "ratings")
+            if pending:
+                st.subheader("Pending cloud submissions")
+                for doc in pending:
+                    payload = doc["payload"]
+                    label = f"{payload['class']['name']} {payload['class']['arm']} · {payload.get('subject') or payload.get('trait')} · {payload['session']} · {payload['term']}"
+                    with st.expander(label):
+                        st.dataframe(pd.DataFrame(payload["rows"]), hide_index=True, width="stretch")
+                        confirmed = st.checkbox("Replace differing laptop values with this submission", key=f"cloud_replace_{doc['key']}")
+                        if st.button("Import reviewed submission", key=f"cloud_import_{doc['key']}"):
+                            try:
+                                apply = cloud_bridge.apply_scores if payload["kind"] == "scores" else cloud_bridge.apply_ratings
+                                apply(doc["key"], doc["revision"], payload, replace=confirmed)
+                                cloud_store.put_document(doc["key"], {"kind": "ack", "received_revision": doc["revision"]}, doc["revision"])
+                                st.success("Imported and cleared the cloud submission.")
+                                st.rerun()
+                            except ValueError as err:
+                                st.error(str(err))
+    except ValueError as err:
+        st.error(str(err))
+
+
 def skills_ratings_page():
     st.title("Affective & Psychomotor")
     st.caption("Record each student's observed skills and behaviour. Saved ratings appear on their report sheet.")
@@ -730,6 +870,18 @@ def skills_ratings_page():
     domain = st.radio("Domain", ["Affective", "Psychomotor"], horizontal=True, key="skills_domain")
     traits = AFFECTIVE_TRAITS if domain == "Affective" else PSYCHOMOTOR_TRAITS
     trait = st.selectbox("Trait", traits, key=f"skills_trait_{domain}")
+    cloud_revision_key = None
+    if cloud_store.mode() == "online":
+        cloud_revision_key = "cloud_revision_" + cloud_bridge.rating_key(class_id, session, term, report_type, domain, trait)
+        reload_cloud = st.button("Reload latest online ratings", key=f"reload_{cloud_revision_key}")
+        if reload_cloud or cloud_revision_key not in st.session_state:
+            try:
+                revision, cloud_values = cloud_bridge.load_online_ratings(class_id, session, term, report_type, domain, trait)
+                st.session_state[cloud_revision_key] = revision
+                st.session_state["values_" + cloud_revision_key] = cloud_values
+            except ValueError as err:
+                st.error(str(err))
+                return
     st.caption("Rating scale · 1 Needs improvement · 2 Fair · 3 Good · 4 Very good · 5 Excellent")
     if notice := st.session_state.pop("skills_notice", None):
         st.success(notice)
@@ -741,6 +893,8 @@ def skills_ratings_page():
             (class_id, session, term, report_type, domain, trait),
         )
     }
+    if cloud_revision_key:
+        saved = st.session_state.get("values_" + cloud_revision_key, {})
     frame = pd.DataFrame([
         {"_student_id": student["id"], "Admission No.": student["admission_no"],
          "Student Name": student["name"], "Rating (1–5)": saved.get(student["id"])}
@@ -751,7 +905,7 @@ def skills_ratings_page():
     with st.form("skills_entry_form"):
         edited = st.data_editor(
             frame, hide_index=True, width="stretch", height=min(660, 44 + 36 * len(frame)),
-            key=f"skills_grid_{class_id}_{session}_{term}_{report_type}_{domain}_{trait}_{revision}",
+            key=f"skills_grid_{class_id}_{session}_{term}_{report_type}_{domain}_{trait}_{revision}_{st.session_state.get(cloud_revision_key, '') if cloud_revision_key else ''}",
             disabled=["_student_id", "Admission No.", "Student Name"],
             column_config={"_student_id": None,
                            "Rating (1–5)": st.column_config.NumberColumn("Rating (1–5)", min_value=1, max_value=5, step=1)},
@@ -770,7 +924,15 @@ def skills_ratings_page():
             if rating != previous:
                 updates.append((student_id, previous, rating))
         try:
-            count = db.save_rating_batch(class_id, session, term, report_type, domain, trait, updates)
+            if cloud_revision_key:
+                values = dict(saved)
+                values.update({sid: rating for sid, previous, rating in updates})
+                st.session_state[cloud_revision_key] = cloud_bridge.save_online_ratings(
+                    class_id, session, term, report_type, domain, trait, students, values, st.session_state[cloud_revision_key])
+                st.session_state["values_" + cloud_revision_key] = values
+                count = len(updates)
+            else:
+                count = db.save_rating_batch(class_id, session, term, report_type, domain, trait, updates)
             st.session_state["skills_notice"] = f"Saved {count} rating change(s)."
             st.session_state["skills_revision"] = revision + 1
             st.rerun()
@@ -785,7 +947,15 @@ def skills_ratings_page():
         if st.button("Fill and save blanks", disabled=fill_rating is None or not blank_students):
             try:
                 updates = [(student_id, None, fill_rating) for student_id in blank_students]
-                count = db.save_rating_batch(class_id, session, term, report_type, domain, trait, updates, fill_blanks=True)
+                if cloud_revision_key:
+                    values = dict(saved)
+                    values.update({sid: rating for sid, previous, rating in updates})
+                    st.session_state[cloud_revision_key] = cloud_bridge.save_online_ratings(
+                        class_id, session, term, report_type, domain, trait, students, values, st.session_state[cloud_revision_key])
+                    st.session_state["values_" + cloud_revision_key] = values
+                    count = len(updates)
+                else:
+                    count = db.save_rating_batch(class_id, session, term, report_type, domain, trait, updates, fill_blanks=True)
                 st.session_state["skills_notice"] = f"Filled {count} blank rating(s)."
                 st.session_state["skills_revision"] = revision + 1
                 st.rerun()
@@ -1300,10 +1470,15 @@ def main(user: dict):
     st.sidebar.caption(db.setting("school_name", "Nobles International School"))
     st.sidebar.caption(f"Built by {DEVELOPER}")
     auth.sidebar_controls(user)
+    if user["role"] == "Administrator" and cloud_store.mode() == "local":
+        with st.sidebar:
+            local_cloud_watch()
+        if notice := st.session_state.pop("cloud_sync_notice", None):
+            st.success(notice)
     if user["role"] == "Administrator":
         pages = [
             "Dashboard", "Classes & Students", "Subjects", "Score Entry", "Affective & Psychomotor",
-            "Score Transfers", "Report Sheets", "Academic History & CGPA", "Staff Accounts", "Settings & Backup",
+            "Score Transfers", "Report Sheets", "Academic History & CGPA", "Staff Accounts", "Cloud Sync", "Settings & Backup",
         ]
     else:
         # Teachers can enter academic marks and observed skills.
@@ -1328,6 +1503,8 @@ def main(user: dict):
         skills_ratings_page()
     elif page == "Score Transfers" and user["role"] == "Administrator":
         score_transfers_page()
+    elif page == "Cloud Sync" and user["role"] == "Administrator":
+        cloud_sync_page()
     elif page == "Report Sheets":
         if user["role"] == "Administrator":
             report_sheets_page(user)

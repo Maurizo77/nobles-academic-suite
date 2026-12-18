@@ -219,9 +219,12 @@ def sidebar_controls(user: dict) -> None:
             elif new != confirm:
                 st.sidebar.error("The new passwords do not match.")
             else:
-                db.update_staff_password(int(user["id"]), hash_password(new))
-                st.sidebar.success("Password updated.")
-                st.rerun()
+                try:
+                    db.update_staff_password(int(user["id"]), hash_password(new))
+                    st.sidebar.success("Password updated.")
+                    st.rerun()
+                except ValueError as err:
+                    st.sidebar.error(str(err))
 
 
 def staff_management_page(current_user: dict) -> None:
@@ -304,8 +307,8 @@ def staff_management_page(current_user: dict) -> None:
                 )
                 st.success("Staff details saved.")
                 st.rerun()
-            except sqlite3.IntegrityError:
-                st.error("That username already belongs to another staff account.")
+            except (ValueError, sqlite3.IntegrityError) as err:
+                st.error(str(err) if isinstance(err, ValueError) else "That username already belongs to another staff account.")
 
     action_cols = st.columns(2)
     with action_cols[0].form("reset_staff_password"):
@@ -319,9 +322,12 @@ def staff_management_page(current_user: dict) -> None:
         elif reset_password != reset_confirm:
             st.error("The passwords do not match.")
         else:
-            db.update_staff_password(int(selected_id), hash_password(reset_password))
-            st.success("Staff password reset.")
-            st.rerun()
+            try:
+                db.update_staff_password(int(selected_id), hash_password(reset_password))
+                st.success("Staff password reset.")
+                st.rerun()
+            except ValueError as err:
+                st.error(str(err))
 
     with action_cols[1]:
         next_active = not bool(selected["active"])
@@ -333,6 +339,9 @@ def staff_management_page(current_user: dict) -> None:
             elif int(selected_id) == int(current_user["id"]) and not next_active:
                 st.error("You cannot disable the account you are currently using.")
             else:
-                db.set_staff_active(int(selected_id), next_active)
-                st.success("Account enabled." if next_active else "Account disabled.")
-                st.rerun()
+                try:
+                    db.set_staff_active(int(selected_id), next_active)
+                    st.success("Account enabled." if next_active else "Account disabled.")
+                    st.rerun()
+                except ValueError as err:
+                    st.error(str(err))

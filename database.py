@@ -306,6 +306,14 @@ def create_staff_account(
     password_hash: str,
     role: str,
 ) -> int:
+    import cloud_store
+    if cloud_store.mode() == "online":
+        import cloud_bridge
+        if cloud_store.get_document("staff"):
+            return cloud_bridge.change_staff("create", username=username.strip(), display_name=display_name.strip(),
+                                             password_hash=password_hash, role=role)
+        if role != "Administrator" or staff_count():
+            raise ValueError("Enable online staff storage in Cloud Sync before creating staff accounts.")
     return run(
         "INSERT INTO staff_accounts(username,display_name,password_hash,role) VALUES (?,?,?,?)",
         (username.strip(), display_name.strip(), password_hash, role),
@@ -313,10 +321,20 @@ def create_staff_account(
 
 
 def update_staff_password(staff_id: int, password_hash: str) -> None:
+    import cloud_store
+    if cloud_store.mode() == "online":
+        import cloud_bridge
+        cloud_bridge.change_staff("update", staff_id=staff_id, password_hash=password_hash)
+        return
     run("UPDATE staff_accounts SET password_hash=? WHERE id=?", (password_hash, staff_id))
 
 
 def update_staff_details(staff_id: int, username: str, display_name: str, role: str) -> None:
+    import cloud_store
+    if cloud_store.mode() == "online":
+        import cloud_bridge
+        cloud_bridge.change_staff("update", staff_id=staff_id, username=username.strip(), display_name=display_name.strip(), role=role)
+        return
     run(
         "UPDATE staff_accounts SET username=?,display_name=?,role=? WHERE id=?",
         (username.strip(), display_name.strip(), role, staff_id),
@@ -324,6 +342,11 @@ def update_staff_details(staff_id: int, username: str, display_name: str, role: 
 
 
 def set_staff_active(staff_id: int, active: bool) -> None:
+    import cloud_store
+    if cloud_store.mode() == "online":
+        import cloud_bridge
+        cloud_bridge.change_staff("update", staff_id=staff_id, active=1 if active else 0)
+        return
     run("UPDATE staff_accounts SET active=? WHERE id=?", (1 if active else 0, staff_id))
 
 
