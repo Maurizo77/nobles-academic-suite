@@ -679,6 +679,86 @@ def score_entry_page():
     st.caption(f"{entered} of {len(students)} students have both assessment marks saved for this subject and report period.")
 
 
+def skills_ratings_page():
+    st.title("Affective & Psychomotor")
+    st.caption("Record each student's observed skills and behaviour. Saved ratings appear on their report sheet.")
+    session, term, report_type = render_context("skills")
+    if session is None:
+        return
+    class_id = select_class(key="skills_class")
+    if class_id is None:
+        return
+    students = students_for_score_entry(class_id, session, term, report_type)
+    if not students:
+        st.info("There are no students available for this class and report period.")
+        return
+
+    domain = st.radio("Domain", ["Affective", "Psychomotor"], horizontal=True, key="skills_domain")
+    traits = AFFECTIVE_TRAITS if domain == "Affective" else PSYCHOMOTOR_TRAITS
+    trait = st.selectbox("Trait", traits, key=f"skills_trait_{domain}")
+    st.caption("Rating scale · 1 Needs improvement · 2 Fair · 3 Good · 4 Very good · 5 Excellent")
+    if notice := st.session_state.pop("skills_notice", None):
+        st.success(notice)
+    saved = {
+        int(row["student_id"]): row["rating"] for row in db.rows(
+            "SELECT r.student_id,rt.rating FROM reports r JOIN students st ON st.id=r.student_id "
+            "JOIN ratings rt ON rt.report_id=r.id WHERE COALESCE(r.class_id_snapshot,st.class_id)=? "
+            "AND r.session=? AND r.term=? AND r.report_type=? AND rt.domain=? AND rt.trait=?",
+            (class_id, session, term, report_type, domain, trait),
+        )
+    }
+    frame = pd.DataFrame([
+        {"_student_id": student["id"], "Admission No.": student["admission_no"],
+         "Student Name": student["name"], "Rating (1–5)": saved.get(student["id"])}
+        for student in students
+    ])
+    frame["Rating (1–5)"] = pd.to_numeric(frame["Rating (1–5)"], errors="coerce").astype("float64")
+    revision = st.session_state.get("skills_revision", 0)
+    with st.form("skills_entry_form"):
+        edited = st.data_editor(
+            frame, hide_index=True, width="stretch", height=min(660, 44 + 36 * len(frame)),
+            key=f"skills_grid_{class_id}_{session}_{term}_{report_type}_{domain}_{trait}_{revision}",
+            disabled=["_student_id", "Admission No.", "Student Name"],
+            column_config={"_student_id": None,
+                           "Rating (1–5)": st.column_config.NumberColumn("Rating (1–5)", min_value=1, max_value=5, step=1)},
+        )
+        submit = st.form_submit_button("Save ratings", type="primary")
+    if submit:
+        updates = []
+        for _, row in edited.iterrows():
+            value = as_float(row["Rating (1–5)"])
+            if value is not None and (not value.is_integer() or not 1 <= value <= 5):
+                st.error(f"Enter a whole number from 1 to 5 for {row['Student Name']}.")
+                return
+            student_id = int(row["_student_id"])
+            rating = int(value) if value is not None else None
+            previous = saved.get(student_id)
+            if rating != previous:
+                updates.append((student_id, previous, rating))
+        try:
+            count = db.save_rating_batch(class_id, session, term, report_type, domain, trait, updates)
+            st.session_state["skills_notice"] = f"Saved {count} rating change(s)."
+            st.session_state["skills_revision"] = revision + 1
+            st.rerun()
+        except (ValueError, sqlite3.Error) as err:
+            st.error(f"Ratings were not saved. {err}")
+
+    blank_students = [student["id"] for student in students if saved.get(student["id"]) is None]
+    st.caption(f"{len(students) - len(blank_students)} of {len(students)} students have a rating for {trait}.")
+    with st.expander("Fill blank ratings for this trait"):
+        st.caption("Use this only when you have assessed every student with a blank rating at the same level. Existing ratings are kept. Save grid edits first.")
+        fill_rating = st.selectbox("Rating to enter in blank cells", [1, 2, 3, 4, 5], index=None, key="skills_fill_rating")
+        if st.button("Fill and save blanks", disabled=fill_rating is None or not blank_students):
+            try:
+                updates = [(student_id, None, fill_rating) for student_id in blank_students]
+                count = db.save_rating_batch(class_id, session, term, report_type, domain, trait, updates, fill_blanks=True)
+                st.session_state["skills_notice"] = f"Filled {count} blank rating(s)."
+                st.session_state["skills_revision"] = revision + 1
+                st.rerun()
+            except (ValueError, sqlite3.Error) as err:
+                st.error(f"Ratings were not saved. {err}")
+
+
 def report_data(student_id, session, term, report_type):
     student = as_dict(db.one(
         "SELECT st.*,cl.level,cl.class_name,cl.arm,cl.class_teacher FROM students st "
@@ -1177,13 +1257,13 @@ def main(user: dict):
     auth.sidebar_controls(user)
     if user["role"] == "Administrator":
         pages = [
-            "Dashboard", "Classes & Students", "Subjects", "Score Entry",
+            "Dashboard", "Classes & Students", "Subjects", "Score Entry", "Affective & Psychomotor",
             "Report Sheets", "Academic History & CGPA", "Staff Accounts", "Settings & Backup",
         ]
     else:
-        # Teachers use the app for school setup and score entry only.
+        # Teachers can enter academic marks and observed skills.
         # Report printing, CGPA, staff administration, and backup stay administrator-only.
-        pages = ["Classes & Students", "Subjects", "Score Entry"]
+        pages = ["Classes & Students", "Subjects", "Score Entry", "Affective & Psychomotor"]
     if st.session_state.get("main_navigation") not in pages:
         st.session_state["main_navigation"] = pages[0]
     page = st.sidebar.radio("School office", pages, key="main_navigation")
@@ -1199,6 +1279,8 @@ def main(user: dict):
         subjects_page()
     elif page == "Score Entry":
         score_entry_page()
+    elif page == "Affective & Psychomotor":
+        skills_ratings_page()
     elif page == "Report Sheets":
         if user["role"] == "Administrator":
             report_sheets_page(user)

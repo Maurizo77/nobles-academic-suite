@@ -364,6 +364,66 @@ def upsert_score(report_id: int, subject_id: int, first, second, exam) -> None:
     )
 
 
+def save_rating_batch(class_id: int, session: str, term: str, report_type: str,
+                      domain: str, trait: str, updates: list[tuple[int, int | None, int | None]],
+                      fill_blanks: bool = False) -> int:
+    """Save one observed trait for a class, preserving other report details."""
+    if domain not in ("Affective", "Psychomotor") or not trait.strip():
+        raise ValueError("Choose a valid domain and trait.")
+    with connect() as conn:
+        class_row = conn.execute("SELECT * FROM classes WHERE id=? AND active=1", (class_id,)).fetchone()
+        if class_row is None:
+            raise ValueError("This class is no longer active. Reload the page.")
+        saved = 0
+        for student_id, previous, rating in updates:
+            if rating is not None and (not isinstance(rating, int) or not 1 <= rating <= 5):
+                raise ValueError("Ratings must be whole numbers from 1 to 5, or blank.")
+            student = conn.execute(
+                "SELECT id FROM students WHERE id=? AND class_id=? AND active=1", (student_id, class_id)
+            ).fetchone()
+            if student is None:
+                raise ValueError("A student has moved or been archived. Reload the page.")
+            conn.execute(
+                "INSERT OR IGNORE INTO reports(student_id,session,term,report_type,class_id_snapshot,"
+                "class_level_snapshot,class_name_snapshot,class_arm_snapshot,class_teacher_snapshot) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (student_id, session, term, report_type, class_id, class_row["level"], class_row["class_name"],
+                 class_row["arm"], class_row["class_teacher"]),
+            )
+            report = conn.execute(
+                "SELECT id,class_id_snapshot FROM reports WHERE student_id=? AND session=? AND term=? AND report_type=?",
+                (student_id, session, term, report_type),
+            ).fetchone()
+            if report["class_id_snapshot"] not in (None, class_id):
+                raise ValueError("A student already has a report in another class for this period. Reload the page.")
+            conn.execute(
+                "UPDATE reports SET class_id_snapshot=COALESCE(class_id_snapshot,?), "
+                "class_level_snapshot=CASE WHEN class_level_snapshot='' THEN ? ELSE class_level_snapshot END, "
+                "class_name_snapshot=CASE WHEN class_name_snapshot='' THEN ? ELSE class_name_snapshot END, "
+                "class_arm_snapshot=CASE WHEN class_arm_snapshot='' THEN ? ELSE class_arm_snapshot END, "
+                "class_teacher_snapshot=CASE WHEN class_teacher_snapshot='' THEN ? ELSE class_teacher_snapshot END WHERE id=?",
+                (class_id, class_row["level"], class_row["class_name"], class_row["arm"], class_row["class_teacher"], report["id"]),
+            )
+            current = conn.execute(
+                "SELECT rating FROM ratings WHERE report_id=? AND domain=? AND trait=?", (report["id"], domain, trait)
+            ).fetchone()
+            current_rating = current["rating"] if current else None
+            if fill_blanks and current_rating is not None:
+                continue
+            if not fill_blanks and current_rating != previous:
+                raise ValueError("A rating changed since this page was loaded. Reload before saving.")
+            if rating is None:
+                conn.execute("DELETE FROM ratings WHERE report_id=? AND domain=? AND trait=?", (report["id"], domain, trait))
+            else:
+                conn.execute(
+                    "INSERT INTO ratings(report_id,domain,trait,rating) VALUES (?,?,?,?) "
+                    "ON CONFLICT(report_id,domain,trait) DO UPDATE SET rating=excluded.rating",
+                    (report["id"], domain, trait, rating),
+                )
+            saved += 1
+        return saved
+
+
 def save_score_batch(class_id: int, subject_id: int, session: str, term: str,
                      report_type: str, score_rows: list[tuple[int, float | None, float | None, float | None]]) -> None:
     """Save an entire class/subject score grid atomically, preserving report class snapshots."""
