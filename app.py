@@ -20,8 +20,9 @@ import score_transfer
 import cloud_bridge
 import cloud_store
 import local_vault
-from assessment_rules import AFFECTIVE_TRAITS, PSYCHOMOTOR_TRAITS, moderate_class_scores
+from assessment_rules import AFFECTIVE_TRAITS, PSYCHOMOTOR_TRAITS, DOMAIN_TRAITS, moderate_class_scores
 from principal_comments import automatic_principal_comment
+from report_readiness import class_report_readiness
 from reporting import render_report, render_report_batch
 
 
@@ -1122,6 +1123,36 @@ def report_sheets_page(user: dict):
     if not roster:
         st.info("Add a student to this class first.")
         return
+    with db.connect() as conn:
+        class_checks = class_report_readiness(
+            conn, [student["id"] for student in roster], class_id, session, term, report_type
+        )
+    with st.expander("Class report preparation", expanded=False):
+        st.caption("Checks saved scores, ratings and attendance for this class and period. "
+                   "A subject with no marks entered cannot yet be detected as missing.")
+        metrics = st.columns(4)
+        metrics[0].metric("Scores complete", f"{sum(c['scores_complete'] for c in class_checks)}/{len(roster)}")
+        metrics[1].metric("Ratings complete", f"{sum(c['ratings_complete'] for c in class_checks)}/{len(roster)}")
+        metrics[2].metric("Attendance entered", f"{sum(c['attendance_complete'] for c in class_checks)}/{len(roster)}")
+        metrics[3].metric("Ready for review", f"{sum(c['ready_for_review'] for c in class_checks)}/{len(roster)}")
+        needs_review = st.checkbox("Show only students needing entries", key=f"readiness_{class_id}_{session}_{term}_{report_type}")
+        checklist = []
+        for student, check in zip(roster, class_checks):
+            if needs_review and check["ready_for_review"]:
+                continue
+            checklist.append({
+                "Student": student["name"],
+                "Subjects complete": f"{check['complete_subjects']}/{check['recorded_subjects']}",
+                "Affective": f"{check['Affective']}/{len(DOMAIN_TRAITS['Affective'])}",
+                "Psychomotor": f"{check['Psychomotor']}/{len(DOMAIN_TRAITS['Psychomotor'])}",
+                "Attendance": "Entered" if check["attendance_complete"] else "Needs entry",
+                "Review": "Ready" if check["ready_for_review"] else "Needs entries",
+            })
+        if checklist:
+            st.dataframe(checklist, hide_index=True, use_container_width=True)
+        else:
+            st.success("All students have the checked entries for review.")
+        st.caption("Also check the school logo, principal signature and period dates in Settings before printing.")
     with st.expander("Print the whole class as one PDF", expanded=False):
         st.caption("Creates one A4 report page per student in alphabetical order. Save the combined PDF, or print the batch.")
         if st.button("Prepare class report batch", key=f"batch_print_{class_id}_{session}_{term}_{report_type}"):
