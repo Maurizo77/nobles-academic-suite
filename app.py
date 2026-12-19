@@ -774,6 +774,8 @@ def local_cloud_watch():
 
 def cloud_sync_page():
     st.title("Cloud Sync")
+    if st.session_state.pop("connection_update_notice", False):
+        st.success("The saved laptop connection was updated securely.")
     mode = cloud_store.mode()
     if not mode:
         st.info("Automatic sync is not connected on this installation yet. Configure the dedicated Nobles Supabase project in the protected app secrets first.")
@@ -797,6 +799,20 @@ def cloud_sync_page():
         st.caption("Use mode online in Streamlit Secrets and local on the laptop. Never put the secret key in GitHub or send it in chat.")
         return
     st.success("Connected to the dedicated Nobles Supabase project.")
+    if mode == "local" and os.name == "nt":
+        with st.expander("Update saved connection"):
+            st.caption("Enter a replacement server key for the saved project. The existing connection is kept if verification fails.")
+            with st.form("update_laptop_supabase", clear_on_submit=True):
+                replacement_key = st.text_input("New Supabase server secret key", type="password")
+                update_connection = st.form_submit_button("Verify and save replacement key", type="primary")
+            if update_connection:
+                try:
+                    local_vault.replace_connection_key(replacement_key)
+                except (ValueError, KeyError) as err:
+                    st.error(f"The replacement was not saved. {err}")
+                else:
+                    st.session_state["connection_update_notice"] = True
+                    st.rerun()
     if st.button("Test connection with sample data"):
         try:
             cloud_store.test_connection()

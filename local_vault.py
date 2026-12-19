@@ -53,3 +53,19 @@ def save_connection(url, secret_key):
                       Persist=2, UserName="Nobles Academic Suite")
     if not api.CredWriteW(ctypes.byref(cred), 0):
         raise ValueError("Windows Credential Manager could not save the Nobles connection.")
+
+
+def replace_connection_key(secret_key):
+    """Verify the replacement against the saved project before saving it."""
+    import cloud_store
+
+    saved = read_connection()
+    if not saved:
+        raise ValueError("No saved laptop connection was found.")
+    try:
+        cloud_store.configure({"mode": "local", "url": saved["url"], "secret_key": secret_key.strip()})
+        cloud_store.get_document("connection-probe")
+        save_connection(saved["url"], secret_key.strip())
+    except (ValueError, KeyError):
+        cloud_store.configure(saved)
+        raise
