@@ -230,13 +230,16 @@ def sidebar_controls(user: dict) -> None:
 def staff_management_page(current_user: dict) -> None:
     st.subheader("Authorized staff accounts")
     st.caption("Each teacher signs in with an individual school username and password. Passwords are stored as salted hashes.")
-    with st.form("create_staff_account"):
+    if st.session_state.pop("staff_created_notice", False):
+        st.success("Staff account created. You can now add the next teacher.")
+    create_revision = st.session_state.get("staff_create_revision", 0)
+    with st.form(f"create_staff_account_{create_revision}"):
         cols = st.columns(2)
-        name = cols[0].text_input("Staff name")
-        username = cols[1].text_input("School username")
-        password = cols[0].text_input("Initial password", type="password")
-        confirm_password = cols[0].text_input("Confirm initial password", type="password")
-        role = cols[1].selectbox("Role", ["Teacher", "Administrator"])
+        name = cols[0].text_input("Staff name", key=f"new_staff_name_{create_revision}")
+        username = cols[1].text_input("School username", key=f"new_staff_username_{create_revision}")
+        password = cols[0].text_input("Initial password", type="password", key=f"new_staff_password_{create_revision}")
+        confirm_password = cols[0].text_input("Confirm initial password", type="password", key=f"new_staff_confirm_{create_revision}")
+        role = cols[1].selectbox("Role", ["Teacher", "Administrator"], key=f"new_staff_role_{create_revision}")
         create = st.form_submit_button("Create staff account", type="primary")
     if create:
         if password != confirm_password:
@@ -244,7 +247,8 @@ def staff_management_page(current_user: dict) -> None:
         else:
             try:
                 create_account(username, name, password, role)
-                st.success(f"Account created for {name.strip() or username.strip()}.")
+                st.session_state["staff_create_revision"] = create_revision + 1
+                st.session_state["staff_created_notice"] = True
                 st.rerun()
             except (ValueError, sqlite3.IntegrityError) as err:
                 st.error(str(err) if str(err) else "That username is already in use.")
