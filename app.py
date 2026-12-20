@@ -841,6 +841,17 @@ def cloud_sync_page():
                     st.warning(error["message"])
             except ValueError as err:
                 st.error(str(err))
+        st.subheader("Publish teacher logins")
+        st.caption("Copy active laptop teachers to the dedicated Nobles Supabase project. This sends names, usernames, roles and salted password hashes. Existing online accounts and student records are preserved. Edit or disable online accounts in the online Staff Accounts page.")
+        teacher_count = db.one("SELECT COUNT(*) FROM staff_accounts WHERE role='Teacher' AND active=1")[0]
+        st.write(f"{teacher_count} active teacher account(s) on this laptop.")
+        teacher_consent = st.checkbox("I authorize publishing these teacher accounts to Nobles Supabase.", key="publish_teacher_consent")
+        if st.button("Publish active teacher accounts", disabled=not teacher_consent or not teacher_count):
+            try:
+                added, unchanged = cloud_bridge.publish_active_teachers()
+                st.success(f"{added} teacher account(s) published. {unchanged} already matched.")
+            except ValueError as err:
+                st.error(str(err))
     st.subheader("Publish the school roster")
     st.caption("Publishing sends active student names, admission numbers, sex, class and arm, class teacher names and the subject list to the Nobles Supabase project. It replaces the cloud roster snapshot.")
     try:

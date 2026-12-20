@@ -386,6 +386,7 @@ def staff_management_page(current_user: dict) -> None:
     )
     selected = by_id[selected_id]
     st.markdown("#### Edit selected staff account")
+    st.caption("To replace a departing teacher, disable their account and create a new Teacher account for the replacement. Manage online access here in the online app.")
     st.caption("Changes to a username or role take effect the next time this staff member signs in.")
     with st.form(f"edit_staff_account_{selected_id}"):
         edit_cols = st.columns(2)

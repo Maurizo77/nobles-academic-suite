@@ -107,6 +107,41 @@ class CloudBridgeTests(unittest.TestCase):
             bridge.change_staff("create_many", accounts=[batch[0]])
         self.assertEqual(db.staff_count(), 22)
 
+    def test_publish_laptop_teachers_preserves_online_admin_and_allows_sign_in(self):
+        import auth
+
+        self.put("staff", {"kind": "staff", "accounts": [
+            {"id": 1, "username": "online.admin", "display_name": "Online Admin",
+             "password_hash": "existing-admin-hash", "role": "Administrator", "active": 1}
+        ]}, 0)
+        db.DB_PATH = self.root / "laptop.sqlite3"
+        auth.create_account("laptop.admin", "Laptop Admin", "admin passphrase 123", "Administrator")
+        auth.create_account("teacher.one", "Teacher One", "teacher passphrase 123", "Teacher")
+        auth.create_account("disabled", "Disabled Teacher", "disabled passphrase 123", "Teacher")
+        db.run("UPDATE staff_accounts SET active=0 WHERE username='disabled'")
+        with patch.object(store, "mode", return_value="local"):
+            self.assertEqual(bridge.publish_active_teachers(), (1, 0))
+            self.assertEqual(bridge.publish_active_teachers(), (0, 1))
+        accounts = self.get("staff")["payload"]["accounts"]
+        self.assertEqual({a["username"] for a in accounts}, {"online.admin", "teacher.one"})
+        self.assertEqual(accounts[0]["password_hash"], "existing-admin-hash")
+        db.DB_PATH = self.root / "online.sqlite3"
+        bridge.prepare_online()
+        teacher = db.staff_by_username("teacher.one")
+        self.assertTrue(teacher["active"])
+        self.assertTrue(auth.verify_password("teacher passphrase 123", teacher["password_hash"]))
+
+    def test_publish_teacher_conflict_does_not_overwrite_cloud(self):
+        self.put("staff", {"kind": "staff", "accounts": [
+            {"id": 1, "username": "teacher", "display_name": "Existing",
+             "password_hash": "different", "role": "Teacher", "active": 1}
+        ]}, 0)
+        db.DB_PATH = self.root / "laptop.sqlite3"
+        db.run("INSERT INTO staff_accounts(username,display_name,password_hash,role) VALUES ('teacher','Local','local-hash','Teacher')")
+        with patch.object(store, "mode", return_value="local"), self.assertRaises(ValueError):
+            bridge.publish_active_teachers()
+        self.assertEqual(self.get("staff")["payload"]["accounts"][0]["password_hash"], "different")
+
     def test_online_roster_refresh_hides_archived_entries_and_preserves_sex(self):
         catalog = self.get("catalog")
         catalog["payload"]["classes"][0]["students"] = [{"admission_no": "001", "name": "Ada Example", "sex": "Female"}]

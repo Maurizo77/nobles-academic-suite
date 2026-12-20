@@ -119,6 +119,41 @@ def enable_staff_storage():
     store.put_document("staff", {"kind": "staff", "accounts": accounts}, 0)
 
 
+def publish_active_teachers():
+    """Copy active laptop teachers to cloud storage, preserving existing accounts."""
+    if store.mode() != "local":
+        raise ValueError("Publish teacher accounts from the laptop administrator app.")
+    doc = store.get_document("staff")
+    if not doc or doc["payload"].get("kind") != "staff":
+        raise ValueError("Enable online staff storage in the online app first.")
+    payload = doc["payload"]
+    accounts = payload["accounts"]
+    existing = {_norm(a["username"]): a for a in accounts}
+    teachers = db.rows(
+        "SELECT username,display_name,password_hash FROM staff_accounts "
+        "WHERE role='Teacher' AND active=1 ORDER BY id"
+    )
+    next_id = max((a["id"] for a in accounts), default=0) + 1
+    additions = []
+    for teacher in teachers:
+        username = _norm(teacher["username"])
+        match = existing.get(username)
+        if match:
+            if (match["role"] != "Teacher" or not match["active"]
+                    or match["password_hash"] != teacher["password_hash"]):
+                raise ValueError("An online username conflicts with a laptop teacher. Review the accounts before publishing.")
+            continue
+        account = {"id": next_id + len(additions), "username": teacher["username"],
+                   "display_name": teacher["display_name"], "password_hash": teacher["password_hash"],
+                   "role": "Teacher", "active": 1}
+        additions.append(account)
+        existing[username] = account
+    if additions:
+        accounts.extend(additions)
+        store.put_document("staff", payload, doc["revision"])
+    return len(additions), len(teachers) - len(additions)
+
+
 def change_staff(operation, **fields):
     """Persist an authorized online staff change with optimistic concurrency."""
     doc = store.get_document("staff")

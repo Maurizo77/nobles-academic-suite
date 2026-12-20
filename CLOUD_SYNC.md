@@ -16,7 +16,7 @@ The laptop remains the permanent school record. Supabase holds the published ros
    ```
 
 4. Open the updated app on the laptop as administrator. In **Cloud Sync**, enter the project URL and server secret key. The app checks the connection and saves it in Windows Credential Manager for the current Windows account.
-5. In online **Cloud Sync**, enable online staff storage. Create the teachers' individual accounts in **Staff Accounts**. Their password hashes and roles are stored in the private project.
+5. In online **Cloud Sync**, enable online staff storage. Create teachers in online **Staff Accounts**, or create them on the laptop and use **Cloud Sync → Publish active teacher accounts**. Review and authorize the copy. Existing online accounts are preserved, and conflicting usernames require review.
 6. Review the laptop's roster. In laptop **Cloud Sync**, explicitly authorize and publish the school roster. This sends active student names, admission numbers, sex, class and arm, class teacher names and subjects to Supabase. Publishing replaces the cloud roster snapshot. Do not publish real student data until the school approves it.
 
 ## Use and review
@@ -27,3 +27,4 @@ The laptop remains the permanent school record. Supabase holds the published ros
 - Term reports use CAT /30 and exams /70. Mid-term reports use two tests /50 each. Report generation applies the existing Junior 70% and Senior 60% benchmark rules.
 - The cloud roster is published explicitly. For durable class, student or subject changes, make them on the laptop and publish the updated roster. Online edits to those lists are temporary until an administrator publishes them in **Cloud Sync**. Use care when publishing from the online app, as it replaces the entire roster.
 - If the laptop is offline or closed, pending submissions remain in Supabase until the laptop receives them. Clearing the payload does not erase copies already open in a teacher's browser session. Keep the laptop database and backups secure.
+- Manage online access in the online **Staff Accounts** page. To replace a teacher, disable the departing teacher's account and create a new Teacher account. Update the class teacher name in the laptop's **Classes & Students** page if needed for reports.
