@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import hmac
+import io
 import os
 import re
 import secrets
 import sqlite3
 import time
+import unicodedata
 
+import pandas as pd
 import streamlit as st
 
 import database as db
@@ -227,11 +231,115 @@ def sidebar_controls(user: dict) -> None:
                     st.sidebar.error(str(err))
 
 
+def _suggest_teacher_username(name: str, used: set[str]) -> str:
+    plain = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().lower()
+    parts = re.findall(r"[a-z0-9]+", plain)
+    base = ".".join(parts[:2])[:40].strip(".") or "teacher"
+    if len(base) < 3:
+        base = "teacher." + base
+    username, suffix = base, 2
+    while username.casefold() in used:
+        ending = f".{suffix}"
+        username = base[:40 - len(ending)] + ending
+        suffix += 1
+    used.add(username.casefold())
+    return username
+
+
+def _credentials_csv(credentials: list[dict]) -> str:
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(["Staff name", "School username", "Initial password"])
+    for item in credentials:
+        name = item["name"]
+        if name.lstrip().startswith(("=", "+", "-", "@")):
+            name = "'" + name
+        writer.writerow([name, item["username"], item["password"]])
+    return output.getvalue()
+
+
+def bulk_teacher_accounts() -> None:
+    with st.expander("Create multiple teacher accounts", expanded=bool(st.session_state.get("teacher_batch_credentials"))):
+        st.caption("Review the names and usernames, then create a separate password for each teacher.")
+        credentials = st.session_state.get("teacher_batch_credentials")
+        if credentials:
+            st.success(f"Created {len(credentials)} teacher account(s). Save the login list now.")
+            st.warning("The downloaded CSV contains passwords. Keep it private and share each login only with its teacher.")
+            st.download_button("Download teacher login list", _credentials_csv(credentials),
+                               file_name="nobles-teacher-logins.csv", mime="text/csv")
+            if st.button("Remove login list from this session"):
+                del st.session_state["teacher_batch_credentials"]
+                st.rerun()
+            return
+
+        if st.button("Use class teacher names", key="load_class_teacher_names"):
+            rows = db.rows("SELECT class_teacher FROM classes WHERE active=1 AND trim(class_teacher)<>'' ORDER BY level,class_name,arm")
+            names = list(dict.fromkeys(row["class_teacher"].strip() for row in rows))
+            st.session_state["teacher_batch_names"] = "\n".join(names)
+            if not names:
+                st.info("No class teacher names are available here yet. Paste the names below.")
+        names_text = st.text_area("Teacher names, one per line", key="teacher_batch_names", height=160)
+        if st.button("Review teacher list", key="review_teacher_batch"):
+            names = [line.strip() for line in names_text.splitlines() if line.strip()]
+            if not names:
+                st.error("Enter at least one teacher name.")
+            else:
+                existing = [dict(row) for row in db.staff_accounts()]
+                used = {row["username"].casefold() for row in existing}
+                existing_names = {row["display_name"].strip().casefold() for row in existing}
+                st.session_state["teacher_batch_rows"] = [
+                    {"Create": name.casefold() not in existing_names, "Staff name": name,
+                     "School username": _suggest_teacher_username(name, used)} for name in names
+                ]
+                st.session_state["teacher_batch_source"] = names_text
+                st.session_state["teacher_batch_revision"] = st.session_state.get("teacher_batch_revision", 0) + 1
+
+        rows = st.session_state.get("teacher_batch_rows")
+        if not rows or st.session_state.get("teacher_batch_source") != names_text:
+            return
+        st.caption("Edit usernames if needed. Names matching existing accounts start unchecked.")
+        revision = st.session_state.get("teacher_batch_revision", 0)
+        edited = st.data_editor(pd.DataFrame(rows), key=f"teacher_batch_editor_{revision}",
+                                hide_index=True, use_container_width=True,
+                                column_config={"Create": st.column_config.CheckboxColumn("Create", default=True)})
+        if st.button("Create selected teacher accounts", type="primary", key="create_teacher_batch"):
+            selected = edited[edited["Create"].fillna(False)].to_dict("records")
+            if not selected:
+                st.error("Select at least one teacher to create.")
+                return
+            used = {row["username"].casefold() for row in db.staff_accounts()}
+            reviewed = []
+            for item in selected:
+                name = str(item["Staff name"] or "").strip()
+                username = str(item["School username"] or "").strip().lower()
+                error = validate_staff_details(username, name)
+                if not name or error or username.casefold() in used or not username[0:1].isalnum():
+                    st.error(error or "Every selected teacher needs a name and a unique username beginning with a letter or number.")
+                    return
+                used.add(username.casefold())
+                reviewed.append((name, username))
+            credentials = [{"name": name, "username": username, "password": "N-" + secrets.token_urlsafe(18)}
+                           for name, username in reviewed]
+            try:
+                with st.spinner("Creating teacher accounts..."):
+                    db.create_teacher_accounts([
+                        {"display_name": item["name"], "username": item["username"],
+                         "password_hash": hash_password(item["password"])} for item in credentials
+                    ])
+            except (ValueError, sqlite3.IntegrityError) as err:
+                st.error(str(err) if isinstance(err, ValueError) else "A username is already in use. Review the list.")
+                return
+            st.session_state["teacher_batch_credentials"] = credentials
+            st.session_state.pop("teacher_batch_rows", None)
+            st.rerun()
+
+
 def staff_management_page(current_user: dict) -> None:
     st.subheader("Authorized staff accounts")
     st.caption("Each teacher signs in with an individual school username and password. Passwords are stored as salted hashes.")
     if st.session_state.pop("staff_created_notice", False):
         st.success("Staff account created. You can now add the next teacher.")
+    bulk_teacher_accounts()
     create_revision = st.session_state.get("staff_create_revision", 0)
     with st.form(f"create_staff_account_{create_revision}"):
         cols = st.columns(2)

@@ -300,6 +300,24 @@ def staff_accounts() -> list[sqlite3.Row]:
     )
 
 
+def create_teacher_accounts(accounts: list[dict]) -> None:
+    """Save a reviewed batch together, using the configured staff store."""
+    if not accounts:
+        return
+    import cloud_store
+
+    if cloud_store.mode() == "online":
+        import cloud_bridge
+
+        cloud_bridge.change_staff("create_many", accounts=accounts)
+        return
+    with connect() as conn:
+        conn.executemany(
+            "INSERT INTO staff_accounts(username,display_name,password_hash,role) VALUES (?,?,?,'Teacher')",
+            [(a["username"], a["display_name"], a["password_hash"]) for a in accounts],
+        )
+
+
 def create_staff_account(
     username: str,
     display_name: str,

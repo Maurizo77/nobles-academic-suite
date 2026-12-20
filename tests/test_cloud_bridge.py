@@ -97,6 +97,16 @@ class CloudBridgeTests(unittest.TestCase):
         with self.assertRaises(store.CloudConflict):
             bridge.save_online_scores(*args, 0)
 
+    def test_teacher_batch_is_saved_together_and_rejects_duplicates(self):
+        db.run("INSERT INTO staff_accounts(username,display_name,password_hash,role) VALUES ('admin','Admin','hash','Administrator')")
+        bridge.enable_staff_storage()
+        batch = [{"username": f"teacher{n}", "display_name": f"Teacher {n}", "password_hash": "hash"} for n in range(21)]
+        bridge.change_staff("create_many", accounts=batch)
+        self.assertEqual(len(self.get("staff")["payload"]["accounts"]), 22)
+        with self.assertRaises(ValueError):
+            bridge.change_staff("create_many", accounts=[batch[0]])
+        self.assertEqual(db.staff_count(), 22)
+
     def test_online_roster_refresh_hides_archived_entries_and_preserves_sex(self):
         catalog = self.get("catalog")
         catalog["payload"]["classes"][0]["students"] = [{"admission_no": "001", "name": "Ada Example", "sex": "Female"}]

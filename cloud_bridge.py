@@ -126,6 +126,23 @@ def change_staff(operation, **fields):
         raise ValueError("Enable secure online staff storage in Cloud Sync first.")
     payload = doc["payload"]
     accounts = payload["accounts"]
+    if operation == "create_many":
+        incoming = fields["accounts"]
+        usernames = {_norm(a["username"]) for a in accounts}
+        for item in incoming:
+            username = _norm(item["username"])
+            if username in usernames:
+                raise ValueError("A username is already in use. Review the teacher list.")
+            usernames.add(username)
+        next_id = max((a["id"] for a in accounts), default=0) + 1
+        accounts.extend(
+            {"username": a["username"], "display_name": a["display_name"],
+             "password_hash": a["password_hash"], "role": "Teacher", "active": 1, "id": next_id + index}
+            for index, a in enumerate(incoming)
+        )
+        store.put_document("staff", payload, doc["revision"])
+        _apply_staff(payload)
+        return None
     if operation == "create":
         if any(_norm(a["username"]) == _norm(fields["username"]) for a in accounts):
             raise ValueError("That username is already in use.")
