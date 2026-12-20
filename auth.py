@@ -137,9 +137,15 @@ def _setup_first_local_admin() -> None:
 
 
 def _login_form() -> None:
+    import cloud_store
+
     st.title("Nobles Academic Suite")
     st.subheader("Staff sign in")
     st.caption("Use the school username and password issued by the administrator.")
+    if cloud_store.mode() == "online":
+        st.caption("Sign-in source · Online school directory")
+    else:
+        st.caption("Sign-in source · Local school directory")
     locked_until = float(st.session_state.get(_LOGIN_LOCK_KEY, 0))
     if time.time() < locked_until:
         remaining = max(1, int(locked_until - time.time()))
@@ -151,8 +157,12 @@ def _login_form() -> None:
         submitted = st.form_submit_button("Sign in", type="primary")
     if not submitted:
         return
-    account = db.staff_by_username(username)
-    if account and account["active"] and verify_password(password, account["password_hash"]):
+    try:
+        account = authenticate_staff(username, password)
+    except (ValueError, sqlite3.Error):
+        st.error("The staff directory is temporarily unavailable. Please try again or contact the administrator.")
+        return
+    if account:
         st.session_state[_SESSION_USER_KEY] = {
             "id": account["id"],
             "username": account["username"],
@@ -169,7 +179,35 @@ def _login_form() -> None:
         st.session_state[_LOGIN_FAILURES_KEY] = 0
         st.warning("Too many unsuccessful attempts. Sign-in is paused for one minute.")
     else:
-        st.error("Username or password is incorrect, or the account is inactive.")
+        st.error("Username or password is incorrect, or the account is inactive. Ask the administrator to reset your password if needed.")
+
+
+def authenticate_staff(username: str, password: str):
+    """Verify hosted logins against the authoritative staff directory."""
+    import cloud_bridge
+    import cloud_store
+
+    document = None
+    if cloud_store.mode() == "online":
+        document = cloud_store.get_document("staff")
+        if document:
+            payload = document.get("payload", {})
+            if payload.get("kind") != "staff" or not isinstance(payload.get("accounts"), list):
+                raise ValueError("Invalid staff directory.")
+            account = next((a for a in payload["accounts"]
+                            if a["username"].strip().casefold() == username.strip().casefold()), None)
+        else:
+            # Only the initial administrator can sign in before cloud storage is enabled.
+            account = db.staff_by_username(username)
+            if account and account["role"] != "Administrator":
+                account = None
+    else:
+        account = db.staff_by_username(username)
+    if not account or not account["active"] or not verify_password(password, account["password_hash"]):
+        return None
+    if document:
+        cloud_bridge.cache_staff_document(document)
+    return account
 
 
 def require_login() -> dict:

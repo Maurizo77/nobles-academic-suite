@@ -96,11 +96,15 @@ def prepare_online():
         db.set_setting("_cloud_catalog_revision", str(catalog["revision"]))
     staff = store.get_document("staff")
     if staff and str(staff["revision"]) != db.setting("_cloud_staff_revision"):
-        _apply_staff(staff["payload"])
-        db.set_setting("_cloud_staff_revision", str(staff["revision"]))
+        cache_staff_document(staff)
 
 
-def _apply_staff(payload):
+def cache_staff_document(document):
+    """Refresh the local sign-in cache and its revision in one transaction."""
+    _apply_staff(document["payload"], document["revision"])
+
+
+def _apply_staff(payload, revision=None):
     if payload.get("kind") != "staff" or not isinstance(payload.get("accounts"), list):
         raise ValueError("Invalid cloud staff records.")
     with db.connect() as conn:
@@ -108,6 +112,9 @@ def _apply_staff(payload):
         for a in payload["accounts"]:
             conn.execute("INSERT INTO staff_accounts(id,username,display_name,password_hash,role,active) VALUES (?,?,?,?,?,?)",
                          (a["id"], a["username"], a["display_name"], a["password_hash"], a["role"], a["active"]))
+        if revision is not None:
+            conn.execute("INSERT INTO settings(key,value) VALUES ('_cloud_staff_revision',?) "
+                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(revision),))
 
 
 def enable_staff_storage():
