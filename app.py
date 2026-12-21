@@ -25,6 +25,7 @@ import governance
 import local_vault
 import backup_service
 import production_ui
+import sync_worker
 from assessment_rules import AFFECTIVE_TRAITS, PSYCHOMOTOR_TRAITS, DOMAIN_TRAITS
 from principal_comments import automatic_principal_comment
 from report_readiness import class_report_readiness
@@ -74,6 +75,8 @@ try:
         if school_profile and cloud_store.school_pin() and db.setting("school_name") != school_profile["payload"]["school_name"]:
             db.set_setting("school_name", school_profile["payload"]["school_name"])
         online_catalog = cloud_bridge.prepare_online()
+    elif cloud_store.mode() == "local":
+        sync_worker.start(cloud_store.configuration())
 except (sqlite3.Error, OSError, ValueError) as err:
     logging.exception("The Nobles Academic database could not be opened during startup.")
     st.title(APP_TITLE)
@@ -922,20 +925,22 @@ def score_transfers_page():
 
 @st.fragment(run_every="30s")
 def local_cloud_watch():
-    """Keep the open administrator laptop app up to date."""
-    try:
-        count, errors = cloud_bridge.sync_downloads()
-        if count:
-            st.session_state["cloud_sync_notice"] = f"Received {count} online submission(s). Adjusted totals are calculated from the latest saved scores."
-            st.success(f"Received {count} online submission(s) on this laptop.")
-            if st.button("Refresh view to see adjusted totals", key="refresh_after_sync"):
-                st.rerun()
-        if errors:
-            st.warning(f"Cloud Sync needs review for {len(errors)} submission(s). Open Cloud Sync.")
-        else:
-            st.caption("Cloud Sync checked")
-    except ValueError as err:
-        st.warning(f"Cloud Sync unavailable. {err}")
+    """Show the background receiver's status to the administrator."""
+    state = sync_worker.status()
+    previous = st.session_state.get("cloud_received_count", state["received"])
+    st.session_state["cloud_received_count"] = state["received"]
+    if state["received"] > previous:
+        st.success("New teacher submissions were received on this laptop.")
+        if st.button("Refresh to see adjusted totals", key="refresh_after_sync"):
+            st.rerun()
+    if state["error"]:
+        st.warning(f"Cloud Sync unavailable. {state['error']}")
+    elif state["review_count"]:
+        st.warning(f"Cloud Sync needs review for {state['review_count']} submission(s). Open Cloud Sync.")
+    elif state["last_check"]:
+        st.caption("Cloud Sync checked")
+    else:
+        st.caption("Cloud Sync is starting")
 
 
 def cloud_sync_page():
@@ -986,7 +991,7 @@ def cloud_sync_page():
         except ValueError as err:
             st.error(str(err))
     if mode == "online":
-        st.caption("Saved teacher scores and ratings are sent to the cloud. The laptop imports them while the administrator app is open.")
+        st.caption("Saved teacher scores and ratings are sent to the cloud. The laptop imports them while its app is running and connected.")
         try:
             if not cloud_store.get_document("staff"):
                 st.warning("Online staff accounts need secure storage before additional accounts can be created.")

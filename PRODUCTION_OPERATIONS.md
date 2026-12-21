@@ -4,7 +4,7 @@
 
 1. Teachers sign in online and enter only the classes and subjects assigned to them.
 2. Completed cells save to an online draft. **Send my saved class entries to laptop** queues the submitted entries and clears their draft copies immediately.
-3. The laptop administrator app, while open and connected, imports the submissions into its local database. Only after a successful local commit does it clear the submitted score payload in Supabase. A small receipt remains to prevent duplicate imports.
+3. The laptop app, while running and connected, imports submissions into its local database in the background. Only after a successful local commit does it clear the submitted score payload in Supabase. A small receipt remains to prevent duplicate imports. The administrator can sign out while the laptop app continues running.
 4. Adjusted whole-number totals are stored on the laptop. Reports and senior CGPA use those totals. Original CAT, exam and test marks remain locally available for corrections and recalculation.
 5. Unsubmitted drafts expire after seven days without an edit when the app next performs cleanup. Queued submissions remain until the laptop receives them. Roster, staff accounts, configuration and small receipts remain in the cloud.
 

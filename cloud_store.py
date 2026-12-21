@@ -52,6 +52,12 @@ def mode():
     return _connection.get()[0]
 
 
+def configuration():
+    """Return the current server-side connection for the laptop receiver."""
+    mode, url, key, school_id = _connection.get()
+    return {"mode": mode, "url": url, "secret_key": key, "school_id": school_id}
+
+
 def project_url():
     return _connection.get()[1]
 
