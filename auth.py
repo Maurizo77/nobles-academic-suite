@@ -17,6 +17,7 @@ import pandas as pd
 import streamlit as st
 
 import database as db
+from school_branding import app_title
 
 
 _PASSWORD_SCHEME = "pbkdf2_sha256"
@@ -86,6 +87,8 @@ def create_account(username: str, display_name: str, password: str, role: str) -
 
 def seed_initial_admin_from_secrets() -> str | None:
     """Create the first cloud administrator from protected host secrets, if configured."""
+    if os.getenv("NOBLES_IGNORE_HOST_SECRETS") == "1":
+        return None
     if db.staff_count():
         return None
     try:
@@ -155,7 +158,7 @@ def _login_form() -> None:
 def _render_login_form() -> None:
     import cloud_store
 
-    st.title("Nobles Academic Suite")
+    st.title(app_title())
     st.subheader("Staff sign in")
     st.caption("Use the school username and password issued by the administrator.")
     role = st.session_state.get("staff_signin_role", "Administrator")

@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from assessment_rules import complete_total, moderate_class_scores, validate_scores
+from school_branding import setup_details
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -282,6 +283,22 @@ def init_db() -> None:
                 action TEXT NOT NULL,
                 details TEXT NOT NULL DEFAULT '{}'
             );
+            CREATE TABLE IF NOT EXISTS session_transitions (
+                id INTEGER PRIMARY KEY,
+                source_session TEXT NOT NULL UNIQUE,
+                target_session TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                backup_path TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS session_transition_items (
+                transition_id INTEGER NOT NULL REFERENCES session_transitions(id),
+                student_id INTEGER NOT NULL REFERENCES students(id),
+                from_class_id INTEGER NOT NULL REFERENCES classes(id),
+                to_class_id INTEGER REFERENCES classes(id),
+                action TEXT NOT NULL CHECK(action IN ('move','repeat','graduate','archive')),
+                PRIMARY KEY(transition_id, student_id)
+            );
             CREATE INDEX IF NOT EXISTS idx_students_class_name ON students(class_id, name);
             CREATE INDEX IF NOT EXISTS idx_reports_context ON reports(session, term, report_type);
             """
@@ -320,7 +337,7 @@ def init_db() -> None:
             for group in groups:
                 recalculate_adjustments(conn, *tuple(group))
             conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES ('_adjusted_scores_version','1')")
-        for key, value in DEFAULT_SETTINGS.items():
+        for key, value in (DEFAULT_SETTINGS | setup_details()).items():
             conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES (?,?)", (key, value))
         if conn.execute("SELECT COUNT(*) FROM grades").fetchone()[0] == 0:
             conn.executemany(
@@ -331,7 +348,7 @@ def init_db() -> None:
             row[0].casefold()
             for row in conn.execute("SELECT name FROM subjects WHERE level='Junior'")
         }
-        for subject in JUNIOR_SUBJECTS:
+        for subject in (() if setup_details() else JUNIOR_SUBJECTS):
             if subject.casefold() not in existing:
                 conn.execute(
                     "INSERT INTO subjects(level,name,credit,active) VALUES ('Junior',?,1,1)",
@@ -341,7 +358,7 @@ def init_db() -> None:
             row[0].casefold()
             for row in conn.execute("SELECT name FROM subjects WHERE level='Senior'")
         }
-        for subject in SENIOR_SUBJECTS:
+        for subject in (() if setup_details() else SENIOR_SUBJECTS):
             if subject.casefold() not in existing:
                 conn.execute(
                     "INSERT INTO subjects(level,name,credit,active) VALUES ('Senior',?,1,1)",

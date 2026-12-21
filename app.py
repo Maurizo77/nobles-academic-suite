@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import html
 import io
 import json
 import logging
@@ -29,13 +30,16 @@ import sync_worker
 import published_catalog as publications
 import subject_requests
 import school_queries
+import school_branding
+import session_transition_ui
+import new_school_ui
 from assessment_rules import AFFECTIVE_TRAITS, PSYCHOMOTOR_TRAITS, DOMAIN_TRAITS
 from principal_comments import automatic_principal_comment
 from report_readiness import class_report_readiness
 from reporting import render_report, render_report_batch
 
 
-APP_TITLE = "Nobles Academic Suite"
+APP_TITLE = school_branding.app_title()
 DEVELOPER = "ENGR Maurizo"
 DEFAULT_SESSION = "2026/2027"
 TERMS = ["First Term", "Second Term", "Third Term"]
@@ -51,7 +55,7 @@ def initialize_database(schema_version):
 
 
 try:
-    sync_config = dict(st.secrets.get("nobles_sync", {}))
+    sync_config = {} if os.getenv("NOBLES_IGNORE_HOST_SECRETS") == "1" else dict(st.secrets.get("nobles_sync", {}))
 except Exception:
     sync_config = {}
 publications.reset()
@@ -60,13 +64,16 @@ if os.getenv("NOBLES_SYNC_MODE"):
                    "secret_key": os.getenv("NOBLES_SYNC_SECRET_KEY", ""), "school_id": os.getenv("NOBLES_SCHOOL_ID", "")}
 try:
     cloud_store.configure(sync_config)
-    initialize_database(2)
-    if not cloud_store.mode():
-        laptop_config = local_vault.read_connection()
-        if laptop_config:
-            cloud_store.configure(laptop_config)
-    school_profile = None
+    initialize_database(3)
     startup_cloud_warning = ""
+    if not cloud_store.mode():
+        try:
+            laptop_config = local_vault.read_connection()
+            if laptop_config:
+                cloud_store.configure(laptop_config)
+        except ValueError as err:
+            startup_cloud_warning = str(err)
+    school_profile = None
     if cloud_store.mode():
         try:
             school_profile = governance.check_binding()
@@ -433,9 +440,17 @@ def senior_class_number(class_name):
     return int(match.group(1)) if match else None
 
 
-def add_admission_no(class_id):
-    count = db.one("SELECT COUNT(*) FROM students WHERE class_id=?", (class_id,))[0]
-    return f"NIS-{int(class_id):02d}-{int(count)+1:04d}"
+def add_admission_no(class_id, conn=None):
+    if conn is None:
+        with db.connect() as connection:
+            return add_admission_no(class_id, connection)
+    school = conn.execute("SELECT value FROM settings WHERE key='school_name'").fetchone()
+    prefix = school_branding.admission_prefix(school[0] if school else "")
+    used = {row[0].casefold() for row in conn.execute("SELECT admission_no FROM students WHERE class_id=?", (class_id,))}
+    number = len(used) + 1
+    while (candidate := f"{prefix}-{int(class_id):02d}-{number:04d}").casefold() in used:
+        number += 1
+    return candidate
 
 
 def image_uri(setting_key):
@@ -460,7 +475,7 @@ def get_school_settings():
 
 def dashboard():
     school = db.setting("school_name", APP_TITLE)
-    st.markdown(f'<div class="hero"><h1>🎓 {APP_TITLE}</h1><p>{school} · Academic records, scoring and term reports</p></div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="hero"><h1>🎓 {html.escape(APP_TITLE)}</h1><p>{html.escape(school)} · Academic records, scoring and term reports</p></div>', unsafe_allow_html=True)
     counts = [
         ("Active students", db.one("SELECT COUNT(*) FROM students WHERE active=1")[0]),
         ("Classes and arms", db.one("SELECT COUNT(*) FROM classes WHERE active=1")[0]),
@@ -491,7 +506,7 @@ def dashboard():
 
 
 def online_dashboard():
-    st.title("Nobles Academic Suite")
+    st.title(APP_TITLE)
     st.caption("Administrator dashboard · Published academic period")
     session, term, report_type = render_context("online_dashboard")
     if not session or not load_online_period(session, term, report_type):
@@ -653,7 +668,7 @@ def classes_students_page():
                         adm = "" if pd.isna(row.get("admission_no")) else str(row.get("admission_no", "")).strip()
                         sid = None if pd.isna(row.get("id")) else int(row["id"])
                         if not adm:
-                            adm = add_admission_no(class_id) if sid is None else f"NIS-{class_id:02d}-{sid:04d}"
+                            adm = add_admission_no(class_id)
                         duplicate_key = adm.casefold()
                         if duplicate_key in seen:
                             raise ValueError(f"Duplicate admission number: {adm}")
@@ -699,7 +714,7 @@ def classes_students_page():
     with tabs[2]:
         st.subheader("Import a roster from CSV")
         st.write("Required columns: **Full Name, Level, Class**. Optional columns: **Admission No, Sex, Arm, Class Teacher**. A class arm is created if needed.")
-        template = pd.DataFrame([{"Admission No": "NIS-001", "Full Name": "Ada Example", "Sex": "Female", "Level": "Junior", "Class": "JSS 1", "Arm": "STAR", "Class Teacher": "Teacher Name"}])
+        template = pd.DataFrame([{"Admission No": "STUDENT-001", "Full Name": "Ada Example", "Sex": "Female", "Level": "Junior", "Class": "JSS 1", "Arm": "STAR", "Class Teacher": "Teacher Name"}])
         st.download_button("Download CSV template", template.to_csv(index=False).encode("utf-8-sig"), "nobles_roster_template.csv", "text/csv")
         uploaded = st.file_uploader("Choose student roster CSV", type=["csv"], key="roster_upload")
         if uploaded:
@@ -738,8 +753,7 @@ def classes_students_page():
                                                          (level_value, class_name, arm_value)).fetchone()
                                 admission_value = str(row[adm_col]).strip() if adm_col else ""
                                 if not admission_value:
-                                    suffix = conn.execute("SELECT COUNT(*)+1 FROM students WHERE class_id=?", (class_row[0],)).fetchone()[0]
-                                    admission_value = f"NIS-{int(class_row[0]):02d}-{int(suffix):04d}"
+                                    admission_value = add_admission_no(class_row[0], conn)
                                 cur = conn.execute("INSERT OR IGNORE INTO students(class_id,admission_no,name,sex) VALUES (?,?,?,?)",
                                                    (class_row[0], admission_value, student_name, str(row[sex_col]).strip() if sex_col else ""))
                                 added += cur.rowcount
@@ -1989,7 +2003,7 @@ def main(user: dict):
         pages = [
             "Dashboard", "School Queries", "Classes & Students", "Subjects", "Score Entry", "Affective & Psychomotor",
             "Score Transfers", "Report Sheets", "Academic History & CGPA", "Staff Accounts", "Cloud Sync",
-            "School Administration", "Clear Test Scores", "Settings & Backup",
+            "School Administration", "Session Transition", "Set Up Another School", "Clear Test Scores", "Settings & Backup",
         ]
     else:
         pages = ["Score Entry", "Affective & Psychomotor"]
@@ -2042,6 +2056,10 @@ def main(user: dict):
             st.error("Staff account management is available to the administrator only.")
     elif page == "School Administration" and user["role"] == "Administrator":
         production_ui.school_administration(user)
+    elif page == "Session Transition" and user["role"] == "Administrator" and cloud_store.mode() != "online":
+        session_transition_ui.page(user, DEFAULT_SESSION)
+    elif page == "Set Up Another School" and user["role"] == "Administrator" and cloud_store.mode() != "online":
+        new_school_ui.page()
     elif page == "Clear Test Scores" and user["role"] == "Administrator":
         production_ui.cleanup_page(user, academic_session_options(), TERMS, REPORT_TYPES)
     elif page == "Settings & Backup":

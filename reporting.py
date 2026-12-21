@@ -15,7 +15,8 @@ def render_report(data: dict) -> str:
     details = data["details"]
     logo = data.get("logo_uri")
     signature = data.get("signature_uri")
-    logo_html = f'<img class="logo" src="{logo}" alt="School logo">' if logo else '<div class="logo-placeholder">NIS</div>'
+    initials = "".join(word[0] for word in str(school.get("school_name", "")).split() if word)[:4].upper() or "S"
+    logo_html = f'<img class="logo" src="{logo}" alt="School logo">' if logo else f'<div class="logo-placeholder">{_e(initials)}</div>'
     signature_html = f'<img class="signature" src="{signature}" alt="Principal signature">' if signature else '<div class="signline"></div>'
 
     if data["report_type"] == "Mid-term Report":
