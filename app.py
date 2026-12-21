@@ -112,6 +112,42 @@ st.markdown(
     .muted { color:#718096; }
     div[data-testid="stMetric"] { background:white; border:1px solid #e6e8ee; padding:12px 16px; border-radius:14px; }
     .stButton button[kind="primary"] { background:#c92f7a; border-color:#c92f7a; }
+    .st-key-staff_signin :is(h1,h2,h3,h4),
+    .st-key-staff_signin [data-testid="stWidgetLabel"] p,
+    .st-key-staff_signin [data-testid="stMarkdownContainer"] p {
+        color:#20344d !important;
+        opacity:1 !important;
+    }
+    .st-key-staff_signin [data-testid="stCaptionContainer"] { color:#40536b !important; }
+    .st-key-staff_signin input {
+        background:#ffffff !important;
+        color:#20344d !important;
+        border-color:#718096 !important;
+        -webkit-text-fill-color:#20344d !important;
+    }
+    .st-key-staff_signin_roles button {
+        background:#ffffff !important;
+        border:2px solid #52657b !important;
+        color:#20344d !important;
+        font-weight:700 !important;
+        min-height:46px;
+    }
+    .st-key-staff_signin_roles button:is([kind="primary"],[data-testid="stBaseButton-primary"]),
+    .st-key-staff_signin [data-testid="stFormSubmitButton"] button {
+        background:#a51f62 !important;
+        border-color:#a51f62 !important;
+        color:#ffffff !important;
+    }
+    .st-key-staff_signin .st-key-staff_signin_roles button:is([kind="primary"],[data-testid="stBaseButton-primary"]) *,
+    .st-key-staff_signin [data-testid="stFormSubmitButton"] button * {
+        color:#ffffff !important;
+        -webkit-text-fill-color:#ffffff !important;
+    }
+    .st-key-staff_signin .st-key-staff_signin_roles button * {
+        font-weight:700 !important;
+        font-size:1.05rem !important;
+    }
+    .st-key-staff_signin button:focus-visible { outline:3px solid #2864b4 !important; outline-offset:2px; }
     </style>
     """,
     unsafe_allow_html=True,

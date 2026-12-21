@@ -143,24 +143,33 @@ def _setup_first_local_admin() -> None:
         st.rerun()
 
 
+def _select_signin_role(role):
+    st.session_state["staff_signin_role"] = role
+
+
 def _login_form() -> None:
+    with st.container(key="staff_signin"):
+        _render_login_form()
+
+
+def _render_login_form() -> None:
     import cloud_store
 
     st.title("Nobles Academic Suite")
     st.subheader("Staff sign in")
     st.caption("Use the school username and password issued by the administrator.")
-    connected_teacher = False
-    if cloud_store.mode() == "local":
-        source = st.radio("Sign in as", ["Laptop administrator", "Teacher"], horizontal=True,
-                          key="local_signin_source")
-        connected_teacher = source == "Teacher"
-        st.caption("Teacher access uses the school's online permissions." if connected_teacher
-                   else "Sign-in source · Local school directory")
-    elif cloud_store.mode() == "online":
-        st.caption("Sign-in source · Online school directory")
-        st.caption("Access follows the classes and subjects published for your account.")
-    else:
-        st.caption("Sign-in source · Local school directory")
+    role = st.session_state.get("staff_signin_role", "Administrator")
+    st.markdown("### Choose your sign-in role")
+    with st.container(key="staff_signin_roles"):
+        for column, option in zip(st.columns(2), ("Administrator", "Teacher")):
+            column.button(option, key=f"signin_role_{option.lower()}", width="stretch",
+                          type="primary" if role == option else "secondary",
+                          on_click=_select_signin_role, args=(option,))
+    st.caption(f"Selected · {role}")
+    connected_teacher = cloud_store.mode() == "local" and role == "Teacher"
+    if role == "Teacher" and not cloud_store.mode():
+        st.info("Teacher sign-in requires the school's online connection. Ask the administrator to connect it in Cloud Sync.")
+        return
     locked_until = float(st.session_state.get(_LOGIN_LOCK_KEY, 0))
     if time.time() < locked_until:
         remaining = max(1, int(locked_until - time.time()))
@@ -184,8 +193,8 @@ def _login_form() -> None:
                 account = None
         else:
             account = authenticate_staff(username, password)
-            if cloud_store.mode() == "local" and account and account["role"] != "Administrator":
-                account = None
+        if account and account["role"] != role:
+            account = None
     except (ValueError, sqlite3.Error):
         st.error("The staff directory is temporarily unavailable. Please try again or contact the administrator.")
         return
