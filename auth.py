@@ -158,7 +158,7 @@ def _login_form() -> None:
                    else "Sign-in source · Local school directory")
     elif cloud_store.mode() == "online":
         st.caption("Sign-in source · Online school directory")
-        st.caption("School access controls · Version 2")
+        st.caption("Access follows the classes and subjects published for your account.")
     else:
         st.caption("Sign-in source · Local school directory")
     locked_until = float(st.session_state.get(_LOGIN_LOCK_KEY, 0))
