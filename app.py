@@ -203,6 +203,20 @@ def select_class(label="Class and arm", level=None, key="class_select", include_
         choices = [dict(row) for row in db.rows(sql + " ORDER BY level,class_name,arm", params)]
     else:
         choices = active_classes(level)
+    if current_user["role"] != "Administrator" and key == "scores_class" and choices:
+        assigned = {c["id"] for c in choices if governance.can_class(
+            teacher_access, current_user["id"],
+            {"level": c["level"], "name": c["class_name"], "arm": c["arm"]})}
+        ids = [c["id"] for c in choices]
+        labels = {c["id"]: class_label(c) + ("" if c["id"] in assigned else " · Not assigned")
+                  for c in choices}
+        st.caption("All published arms are listed. You can enter scores only for arms assigned to your account.")
+        selected = st.selectbox(label, ids, index=next((i for i, cid in enumerate(ids) if cid in assigned), 0),
+                                format_func=labels.get, key=key)
+        if selected not in assigned:
+            st.info("This arm is not assigned to your account. Ask the administrator to grant access in School Administration.")
+            return None
+        return selected
     if current_user["role"] != "Administrator":
         choices = [c for c in choices if governance.can_class(
             teacher_access, current_user["id"], {"level": c["level"], "name": c["class_name"], "arm": c["arm"]},
