@@ -52,6 +52,15 @@ class OnlineSignInTests(unittest.TestCase):
         self.assertFalse(app.exception)
         self.assertEqual(app.success[0].value, "Signed in")
 
+    def test_sign_in_shows_public_introduction_and_both_roles(self):
+        from streamlit.testing.v1 import AppTest
+
+        app = AppTest.from_string("import auth\nauth._render_login_form()").run(timeout=30)
+        self.assertFalse(app.exception)
+        self.assertTrue(any("School reporting made simpler" in item.value for item in app.markdown))
+        self.assertTrue(any("school demonstration" in item.value for item in app.caption))
+        self.assertTrue({"Administrator", "Teacher", "Sign in"} <= {button.label for button in app.button})
+
 
 if __name__ == "__main__":
     unittest.main()

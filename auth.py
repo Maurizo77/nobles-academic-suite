@@ -159,6 +159,11 @@ def _render_login_form() -> None:
     import cloud_store
 
     st.title(app_title())
+    with st.container(key="suite_introduction", border=True):
+        st.markdown("**School reporting made simpler**")
+        st.write("Manage classes and student records, collect teacher scores, and prepare printable "
+                 "reports with senior CGPA tracking.")
+        st.caption("Built by ENGR Maurizo · Contact ENGR Maurizo to arrange a school demonstration.")
     st.subheader("Staff sign in")
     st.caption("Use the school username and password issued by the administrator.")
     role = st.session_state.get("staff_signin_role", "Administrator")
