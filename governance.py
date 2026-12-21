@@ -125,6 +125,8 @@ def require_writable():
 def _require_protocol(project):
     try:
         version = store.protocol_version()
+    except store.CloudError:
+        raise
     except ValueError:
         raise ValueError("The school database needs its production setup completed by an administrator.") from None
     if version < 3:

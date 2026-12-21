@@ -2,13 +2,18 @@
 
 import json
 import hashlib
+import logging
 import re
+import socket
+import ssl
+import time
 from contextvars import ContextVar
+from http.client import HTTPException
 from pathlib import Path
 from uuid import UUID
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 class CloudError(ValueError):
@@ -19,6 +24,16 @@ class CloudConflict(CloudError):
     pass
 
 
+class CloudUnavailable(CloudError):
+    """A temporary connection failure or an unconfirmed response."""
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_http = build_opener(_NoRedirect())
 _connection = ContextVar("nobles_cloud_connection", default=("", "", "", ""))
 
 
@@ -73,13 +88,33 @@ def _request(path, body=None):
     data = json.dumps(body, allow_nan=False).encode("utf-8") if body is not None else None
     headers = {"apikey": key, "Accept": "application/json", "Content-Type": "application/json"}
     req = Request(url + "/rest/v1/" + path, data=data, headers=headers, method="POST" if data is not None else "GET")
-    try:
-        with urlopen(req, timeout=20) as response:
-            return json.loads(response.read().decode("utf-8"))
-    except HTTPError as err:
-        raise CloudError(f"Supabase returned HTTP {err.code}. Check the project setup and server secrets.") from None
-    except (URLError, TimeoutError, OSError, ValueError):
-        raise CloudError("Could not reach the Nobles Supabase project. Check the connection and try again.") from None
+    # Only repeat reads. A write may have reached the server even if its reply was lost.
+    read_only = data is None or path == "rpc/nobles_sync_protocol"
+    attempts = 3 if read_only else 1
+    for attempt in range(attempts):
+        try:
+            with _http.open(req, timeout=12 if read_only else 20) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except HTTPError as err:
+            status = err.code
+            err.close()
+            if status in (401, 403):
+                raise CloudError("Supabase rejected the school connection. Check the saved server key and project.") from None
+            if status not in (408, 429, 500, 502, 503, 504):
+                raise CloudError(f"Supabase rejected the request (HTTP {status}). Check the school setup.") from None
+            failure = "Supabase is temporarily busy. Try again shortly."
+        except (URLError, OSError, HTTPException, ValueError) as err:
+            reason = getattr(err, "reason", err)
+            if isinstance(reason, ssl.SSLCertVerificationError):
+                raise CloudError("The secure connection could not be verified. Check the laptop date and network.") from None
+            if isinstance(reason, socket.gaierror):
+                failure = "The school connection could not find Supabase. Check the internet and DNS connection."
+            else:
+                failure = "The school connection was interrupted. Check the internet connection and retry."
+        if attempt + 1 < attempts:
+            time.sleep((0.5, 1.2)[attempt])
+    logging.warning("Supabase %s request unavailable after %s attempt(s)", "read" if read_only else "write", attempts)
+    raise CloudUnavailable(failure) from None
 
 
 def get_document(key):
@@ -109,7 +144,17 @@ def list_documents(prefix, kind=None):
 
 
 def put_document(key, payload, expected):
-    revision = _request("rpc/nobles_put_document", {"p_key": key, "p_payload": payload, "p_expected": expected})
+    try:
+        revision = _request("rpc/nobles_put_document", {"p_key": key, "p_payload": payload, "p_expected": expected})
+    except CloudUnavailable:
+        # Recover a lost acknowledgement without repeating a potentially committed write.
+        try:
+            current = get_document(key)
+        except CloudError:
+            current = None
+        if current and current["revision"] == expected + 1 and current["payload"] == payload:
+            return current["revision"]
+        raise CloudUnavailable("The save could not be confirmed. Reload the latest entry before trying again.") from None
     if revision is None:
         raise CloudConflict("This record changed elsewhere. Reload the latest version before saving.")
     return int(revision)

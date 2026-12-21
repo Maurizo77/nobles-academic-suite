@@ -12,10 +12,12 @@ _lock = threading.Lock()
 _wake = threading.Event()
 _thread = None
 _config = None
-_status = {"last_check": None, "received": 0, "review_count": 0, "error": ""}
+_status = {"last_check": None, "last_success": None, "received": 0, "review_count": 0,
+           "error": "", "retry_seconds": 0}
 
 
 def _receive():
+    failures = 0
     while True:
         with _lock:
             config = dict(_config)
@@ -28,12 +30,21 @@ def _receive():
         except Exception:
             logging.exception("The Nobles laptop receiver could not complete a sync.")
             count, errors, error = 0, [], "The receiver needs attention. Check Cloud Sync and the laptop log."
+        if error:
+            failures += 1
+            delay = (5, 15, 30, 60)[min(failures - 1, 3)]
+        else:
+            failures, delay = 0, 30
         with _lock:
-            _status["last_check"] = datetime.now(timezone.utc).isoformat()
+            checked = datetime.now(timezone.utc).isoformat()
+            _status["last_check"] = checked
+            if not error:
+                _status["last_success"] = checked
             _status["received"] += count
             _status["review_count"] = len(errors)
             _status["error"] = error
-        _wake.wait(30)
+            _status["retry_seconds"] = delay if error else 0
+        _wake.wait(delay)
         _wake.clear()
 
 

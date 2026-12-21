@@ -1081,7 +1081,7 @@ def local_cloud_watch():
         if st.button("Refresh to see adjusted totals", key="refresh_after_sync"):
             st.rerun()
     if state["error"]:
-        st.warning(f"Cloud Sync unavailable. {state['error']}")
+        st.warning(f"Cloud Sync will retry automatically. {state['error']}")
     elif state["review_count"]:
         st.warning(f"Cloud Sync needs review for {state['review_count']} submission(s). Open Cloud Sync.")
     elif state["last_check"]:
@@ -1118,7 +1118,6 @@ def cloud_sync_page():
         st.code('[nobles_sync]\nmode = "local"\nurl = "https://YOUR_PROJECT.supabase.co"\nsecret_key = "YOUR_SERVER_SECRET_KEY"', language="toml")
         st.caption("Use mode online in Streamlit Secrets and local on the laptop. Never put the secret key in GitHub or send it in chat.")
         return
-    st.success("Connected to the dedicated Nobles Supabase project.")
     if mode == "local" and os.name == "nt":
         with st.expander("Update saved connection"):
             st.caption("Enter a replacement server key for the saved project. The existing connection is kept if verification fails.")
@@ -1133,6 +1132,14 @@ def cloud_sync_page():
                 else:
                     st.session_state["connection_update_notice"] = True
                     st.rerun()
+    try:
+        cloud_store.get_revision("governance")
+    except ValueError as err:
+        st.warning(f"The saved school connection is unavailable. {err}")
+        st.caption("Your laptop records remain available. Check the connection and retry.")
+        st.button("Retry school connection", key="retry_school_connection")
+        return
+    st.success("Connected to the dedicated Nobles Supabase project.")
     if st.button("Test connection with sample data"):
         try:
             cloud_store.test_connection()
@@ -1896,7 +1903,7 @@ def main(user: dict):
     st.sidebar.caption(db.setting("school_name", "Nobles International School"))
     st.sidebar.caption(f"Built by {DEVELOPER}")
     auth.sidebar_controls(user)
-    if user["role"] == "Administrator" and startup_cloud_warning:
+    if user["role"] == "Administrator" and startup_cloud_warning and cloud_store.mode() != "local":
         st.sidebar.warning("Cloud Sync is unavailable. Laptop reports remain available. " + startup_cloud_warning)
     if user["role"] == "Administrator" and cloud_store.mode() != "online":
         with st.sidebar:
