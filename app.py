@@ -732,7 +732,8 @@ def score_entry_page():
     first_label, first_max, second_label, second_max = ("Test 1", 50, "Test 2", 50) if report_type == "Mid-term Report" else ("CAT", 30, "Exams", 70)
     st.caption(f"{class_label(cls)} · {subject['name']} · {session} · {term} · {report_type}")
     benchmark = 70 if cls["level"] == "Junior" else 60
-    st.info(f"{first_label} is out of {first_max}; {second_label} is out of {second_max}. The saved marks stay editable as entered. The report applies the {benchmark}% class-arm benchmark rule to complete totals.")
+    st.info(f"{first_label} is out of {first_max} and {second_label} is out of {second_max}. "
+            f"The report applies the {benchmark}% benchmark to complete totals for this class and arm.")
     score_by_student = {}
     for row in db.rows(
         "SELECT r.student_id,sc.first_score,sc.second_score,sc.exam_score FROM reports r "
@@ -743,6 +744,9 @@ def score_entry_page():
         score_by_student[int(row["student_id"])] = dict(row)
     if online:
         score_by_student = entry["initial_values"]
+    adjusted_scores = {} if online else moderate_class_scores(
+        {sid: report_score(score, report_type) for sid, score in score_by_student.items()}, cls["level"]
+    )
     rows = []
     for student in students:
         old = score_by_student.get(student["id"], {})
@@ -751,15 +755,24 @@ def score_entry_page():
         else:
             first, second = old.get("first_score"), old.get("exam_score")
         total = (float(first) + float(second)) if first is not None and second is not None else None
-        rows.append({"_student_id": student["id"], "Admission No.": student["admission_no"], "Student Name": student["name"],
-                     first_label: first, second_label: second, "Raw total /100": total})
+        row = {"_student_id": student["id"], "Admission No.": student["admission_no"], "Student Name": student["name"],
+               first_label: first, second_label: second, "Raw total /100": total}
+        if not online:
+            adjusted = adjusted_scores.get(student["id"])
+            row["Added marks"] = adjusted - total if adjusted is not None and total is not None else None
+            row["Adjusted /100"] = adjusted
+        rows.append(row)
     frame = pd.DataFrame(rows)
-    for column in (first_label, second_label, "Raw total /100"):
+    calculated_columns = ["Raw total /100"] + ([] if online else ["Added marks", "Adjusted /100"])
+    for column in [first_label, second_label, *calculated_columns]:
         frame[column] = pd.to_numeric(frame[column], errors="coerce").astype("float64")
+    if not online:
+        st.caption(f"Adjusted totals use the {benchmark}% benchmark and the lowest complete score in this class and arm. "
+                   "Save scores to recalculate. Totals can change as more scores arrive.")
     with (nullcontext() if online else st.form("score_entry_form")):
         edited = st.data_editor(
             frame, hide_index=True, use_container_width=True, height=min(660, 44 + 36 * max(len(frame), 1)),
-            key=entry["grid_key"] if online else f"score_grid_{class_id}_{subject_id}_{report_type}_{term}_{session}",
+            key=entry["grid_key"] if online else f"score_grid_{class_id}_{subject_id}_{report_type}_{term}_{session}_{st.session_state.get('local_score_grid_revision', 0)}",
             column_config={
                 "_student_id": None,
                 "Admission No.": st.column_config.TextColumn(disabled=True),
@@ -767,8 +780,12 @@ def score_entry_page():
                 first_label: st.column_config.NumberColumn(first_label, min_value=0, max_value=first_max, step=0.5, format="%.1f"),
                 second_label: st.column_config.NumberColumn(second_label, min_value=0, max_value=second_max, step=0.5, format="%.1f"),
                 "Raw total /100": None if online else st.column_config.NumberColumn("Raw total /100", disabled=True, format="%.1f"),
+                **({} if online else {
+                    "Added marks": st.column_config.NumberColumn("Added marks", disabled=True, format="%.1f"),
+                    "Adjusted /100": st.column_config.NumberColumn("Adjusted /100", disabled=True, format="%.1f"),
+                }),
             },
-            disabled=["_student_id", "Admission No.", "Student Name", "Raw total /100"],
+            disabled=["_student_id", "Admission No.", "Student Name", *calculated_columns],
         )
         save = False if online else st.form_submit_button("Save scores", type="primary")
     if online or save:
@@ -796,6 +813,7 @@ def score_entry_page():
         else:
             try:
                 db.save_score_batch(class_id, subject_id, session, term, report_type, values)
+                st.session_state["local_score_grid_revision"] = st.session_state.get("local_score_grid_revision", 0) + 1
                 st.session_state.pop(f"class_transfer_{class_id}_{session}_{term}_{report_type}", None)
                 st.success(f"Saved all {len(values)} score row(s). You can edit them and save again if you spot a typing mistake.")
                 st.rerun()
@@ -858,8 +876,9 @@ def local_cloud_watch():
     try:
         count, errors = cloud_bridge.sync_downloads()
         if count:
+            st.session_state["cloud_sync_notice"] = f"Received {count} online submission(s). Adjusted totals are calculated from the latest saved scores."
             st.success(f"Received {count} online submission(s) on this laptop.")
-            if st.button("Refresh current view", key="refresh_after_sync"):
+            if st.button("Refresh view to see adjusted totals", key="refresh_after_sync"):
                 st.rerun()
         if errors:
             st.warning(f"Cloud Sync needs review for {len(errors)} submission(s). Open Cloud Sync.")
@@ -1306,6 +1325,22 @@ def report_sheets_page(user: dict):
     }
     status_renderers.get(data["status"], st.info)(f"**{data['status']}** · {data['status_message']}")
     st.caption("Pass/Fail follows the adjusted average printed on this report and the current grade keys. With the Junior/Senior benchmark floors, complete reports will normally be Pass under the default grade scale.")
+    with st.expander(f"Benchmark calculation · {data['benchmark']}%", expanded=True):
+        st.caption("For each subject, the lowest complete score is raised to the benchmark when needed. "
+                   "One tenth of that increase is added to other scores, with the benchmark as the minimum. "
+                   "The printed report uses the adjusted totals. The original marks remain saved.")
+        calculations = [{
+            "Subject": row["subject"],
+            "Original total": number_text(row["raw_total"]) or "—",
+            "Added marks": number_text(row["adjusted_total"] - row["raw_total"])
+            if row["adjusted_total"] is not None and row["raw_total"] is not None else "—",
+            "Adjusted total": number_text(row["adjusted_total"]) or "—",
+        } for row in data["score_rows"]]
+        if calculations:
+            st.dataframe(calculations, hide_index=True, use_container_width=True)
+            st.caption("Calculations update as complete scores arrive for the class and arm.")
+        else:
+            st.info("No subject scores are available for this report yet.")
     readiness = data["report_readiness"]
     with st.expander("Report preparation checklist", expanded=data["status"] in {"Pending", "Incomplete", "Review"}):
         st.caption("Cognitive results and the default principal comment come from saved scores. Ratings and attendance require staff input.")
