@@ -373,6 +373,46 @@ def dashboard():
         st.caption("No scores have been entered yet. Create a class, add students and subjects, then begin score entry.")
 
 
+def online_dashboard():
+    st.title("Nobles Academic Suite")
+    st.caption(f"{db.setting('school_name', APP_TITLE)} · Administrator dashboard")
+    counts = [
+        ("Active students", db.one("SELECT COUNT(*) FROM students WHERE active=1")[0]),
+        ("Classes and arms", db.one("SELECT COUNT(*) FROM classes WHERE active=1")[0]),
+        ("Junior subjects", db.one("SELECT COUNT(*) FROM subjects WHERE level='Junior' AND active=1")[0]),
+        ("Senior subjects", db.one("SELECT COUNT(*) FROM subjects WHERE level='Senior' AND active=1")[0]),
+    ]
+    for column, (label, value) in zip(st.columns(4), counts):
+        column.metric(label, value)
+    st.info("Open Classes & Students to view the published roster. Manage the official roster on the laptop and publish changes from Cloud Sync.")
+
+
+def online_roster_page():
+    st.title("Classes & Students")
+    st.caption("Published school roster · Changes are managed on the administrator laptop.")
+    class_id = select_class(key="online_roster_class")
+    if class_id is None:
+        return
+    cls = db.one("SELECT class_teacher FROM classes WHERE id=?", (class_id,))
+    students = students_for_class(class_id, active_only=True)
+    st.write(f"**Class teacher:** {cls['class_teacher'] or 'Not assigned'}")
+    st.caption(f"{len(students)} active student(s)")
+    if students:
+        frame = pd.DataFrame([{"Student": s["name"], "Admission number": s["admission_no"], "Sex": s["sex"]} for s in students])
+        st.dataframe(frame, hide_index=True, use_container_width=True)
+
+
+def online_subjects_page():
+    st.title("Subjects")
+    st.caption("Published subject lists · Edit the official lists on the administrator laptop.")
+    level = st.radio("Education level", ["Junior", "Senior"], horizontal=True, key="online_subject_level")
+    subjects = subjects_for_level(level)
+    st.caption(f"{len(subjects)} active subject(s)")
+    if subjects:
+        st.dataframe(pd.DataFrame([{"Subject": s["name"], "Credit": s["credit"]} for s in subjects]),
+                     hide_index=True, use_container_width=True)
+
+
 def classes_students_page():
     st.title("Classes & Students")
     tabs = st.tabs(["Classes and arms", "Student roster", "Import / Export"])
@@ -1732,7 +1772,8 @@ def main(user: dict):
         if notice := st.session_state.pop("cloud_sync_notice", None):
             st.success(notice)
     if user["role"] == "Administrator" and cloud_store.mode() == "online":
-        pages = ["Score Entry", "Affective & Psychomotor", "Staff Accounts", "Cloud Sync", "School Administration"]
+        pages = ["Dashboard", "Classes & Students", "Subjects", "Score Entry", "Affective & Psychomotor",
+                 "Staff Accounts", "Cloud Sync", "School Administration"]
     elif user["role"] == "Administrator":
         pages = [
             "Dashboard", "Classes & Students", "Subjects", "Score Entry", "Affective & Psychomotor",
@@ -1747,13 +1788,22 @@ def main(user: dict):
     st.sidebar.divider()
     if page == "Dashboard":
         if user["role"] == "Administrator":
-            dashboard()
+            if cloud_store.mode() == "online":
+                online_dashboard()
+            else:
+                dashboard()
         else:
             st.error("The dashboard is available to the administrator only.")
     elif page == "Classes & Students":
-        classes_students_page()
+        if user["role"] == "Administrator" and cloud_store.mode() == "online":
+            online_roster_page()
+        elif user["role"] == "Administrator":
+            classes_students_page()
     elif page == "Subjects":
-        subjects_page()
+        if user["role"] == "Administrator" and cloud_store.mode() == "online":
+            online_subjects_page()
+        elif user["role"] == "Administrator":
+            subjects_page()
     elif page == "Score Entry":
         score_entry_page()
     elif page == "Affective & Psychomotor":
