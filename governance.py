@@ -126,9 +126,9 @@ def _require_protocol(project):
     try:
         version = store.protocol_version()
     except ValueError:
-        raise ValueError("Run supabase_production_upgrade.sql in this school's Supabase SQL Editor first.") from None
+        raise ValueError("The school database needs its production setup completed by an administrator.") from None
     if version < 3:
-        raise ValueError("Run supabase_period_publication.sql in this school's Supabase SQL Editor first.")
+        raise ValueError("The school database needs the period-access update completed by an administrator.")
 
 
 def grants_for(document, staff_id):

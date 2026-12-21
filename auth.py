@@ -149,7 +149,14 @@ def _login_form() -> None:
     st.title("Nobles Academic Suite")
     st.subheader("Staff sign in")
     st.caption("Use the school username and password issued by the administrator.")
-    if cloud_store.mode() == "online":
+    connected_teacher = False
+    if cloud_store.mode() == "local":
+        source = st.radio("Sign in as", ["Laptop administrator", "Teacher"], horizontal=True,
+                          key="local_signin_source")
+        connected_teacher = source == "Teacher"
+        st.caption("Teacher access uses the school's online permissions." if connected_teacher
+                   else "Sign-in source · Local school directory")
+    elif cloud_store.mode() == "online":
         st.caption("Sign-in source · Online school directory")
         st.caption("School access controls · Version 2")
     else:
@@ -166,17 +173,24 @@ def _login_form() -> None:
     if not submitted:
         return
     try:
-        if cloud_store.mode() == "online":
+        if cloud_store.mode() == "online" or connected_teacher:
             wait = cloud_store.login_guard(username)
             if wait:
                 st.warning(f"Sign-in is temporarily paused. Try again in {wait} seconds.")
                 return
-        account = authenticate_staff(username, password)
+        if connected_teacher:
+            account = connected_teacher_account(username=username)
+            if not account or not verify_password(password, account["password_hash"]):
+                account = None
+        else:
+            account = authenticate_staff(username, password)
+            if cloud_store.mode() == "local" and account and account["role"] != "Administrator":
+                account = None
     except (ValueError, sqlite3.Error):
         st.error("The staff directory is temporarily unavailable. Please try again or contact the administrator.")
         return
     if account:
-        if cloud_store.mode() == "online":
+        if cloud_store.mode() == "online" or connected_teacher:
             try:
                 cloud_store.login_guard(username, success=True)
             except ValueError:
@@ -187,6 +201,7 @@ def _login_form() -> None:
             "display_name": account["display_name"] or account["username"],
             "role": account["role"],
             "credential_tag": _credential_tag(account["password_hash"]),
+            "connected_teacher": connected_teacher,
         }
         st.session_state[_LOGIN_FAILURES_KEY] = 0
         st.session_state.pop(_LOGIN_LOCK_KEY, None)
@@ -230,8 +245,45 @@ def authenticate_staff(username: str, password: str):
     return account
 
 
+def connected_teacher_account(*, username=None, staff_id=None):
+    """Read the authoritative teacher account without replacing the laptop directory."""
+    import cloud_store
+
+    document = cloud_store.get_document("staff")
+    if not document:
+        return None
+    payload = document.get("payload", {})
+    if payload.get("kind") != "staff" or not isinstance(payload.get("accounts"), list):
+        raise ValueError("Invalid staff directory.")
+    return next((account for account in payload["accounts"]
+                 if account.get("role") == "Teacher" and account.get("active")
+                 and (staff_id is None or account.get("id") == staff_id)
+                 and (username is None or account.get("username", "").casefold() == username.strip().casefold())), None)
+
+
+def _update_online_password(user, current, new, *, cache_locally):
+    import cloud_bridge
+    import cloud_store
+
+    document = cloud_store.get_document("staff")
+    payload = (document or {}).get("payload", {})
+    if payload.get("kind") != "staff":
+        raise ValueError("The school staff directory is unavailable.")
+    account = next((a for a in payload.get("accounts", []) if a.get("id") == user["id"]
+                    and a.get("username") == user["username"] and a.get("role") == user["role"]
+                    and a.get("active")), None)
+    if not account or not verify_password(current, account["password_hash"]):
+        raise ValueError("The current password is incorrect or the account changed.")
+    account["password_hash"] = hash_password(new)
+    revision = cloud_store.put_document("staff", payload, document["revision"])
+    if cache_locally:
+        cloud_bridge.cache_staff_document({"payload": payload, "revision": revision})
+
+
 def require_login() -> dict:
     """Require an active staff account before rendering any school records."""
+    import cloud_store
+
     setup_error = seed_initial_admin_from_secrets()
     if setup_error:
         st.error(setup_error)
@@ -247,7 +299,16 @@ def require_login() -> dict:
 
     session_user = st.session_state.get(_SESSION_USER_KEY)
     if session_user:
-        account = db.staff_by_id(int(session_user.get("id", 0)))
+        if session_user.get("connected_teacher") and cloud_store.mode() == "local":
+            try:
+                account = connected_teacher_account(staff_id=int(session_user.get("id", 0)))
+            except ValueError:
+                st.warning("Teacher sign-in is temporarily unavailable. Check the school connection and try again.")
+                st.stop()
+        else:
+            account = db.staff_by_id(int(session_user.get("id", 0)))
+            if cloud_store.mode() == "local" and account and account["role"] != "Administrator":
+                account = None
         if account and account["active"] and hmac.compare_digest(
             session_user.get("credential_tag", ""), _credential_tag(account["password_hash"])
         ):
@@ -274,7 +335,14 @@ def sidebar_controls(user: dict) -> None:
             confirm = st.text_input("Confirm new password", type="password")
             submitted = st.form_submit_button("Update password")
         if submitted:
-            account = db.staff_by_id(int(user["id"]))
+            import cloud_store
+            connected_teacher = bool(st.session_state.get(_SESSION_USER_KEY, {}).get("connected_teacher"))
+            try:
+                account = (connected_teacher_account(staff_id=int(user["id"])) if connected_teacher
+                           else db.staff_by_id(int(user["id"])))
+            except ValueError:
+                st.sidebar.error("The school directory is temporarily unavailable.")
+                return
             error = validate_credentials(user["username"], new)
             if not account or not verify_password(current, account["password_hash"]):
                 st.sidebar.error("Current password is incorrect.")
@@ -284,10 +352,8 @@ def sidebar_controls(user: dict) -> None:
                 st.sidebar.error("The new passwords do not match.")
             else:
                 try:
-                    import cloud_store
                     if cloud_store.mode() == "online":
-                        import cloud_bridge
-                        cloud_bridge.change_staff("update", staff_id=int(user["id"]), password_hash=hash_password(new))
+                        _update_online_password(user, current, new, cache_locally=not connected_teacher)
                     else:
                         db.update_staff_password(int(user["id"]), hash_password(new))
                     st.sidebar.success("Password updated.")

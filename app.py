@@ -27,6 +27,7 @@ import backup_service
 import production_ui
 import sync_worker
 import published_catalog as publications
+import subject_requests
 from assessment_rules import AFFECTIVE_TRAITS, PSYCHOMOTOR_TRAITS, DOMAIN_TRAITS
 from principal_comments import automatic_principal_comment
 from report_readiness import class_report_readiness
@@ -121,8 +122,14 @@ current_user = auth.require_login()
 teacher_access = None
 if current_user["role"] != "Administrator":
     try:
+        if cloud_store.mode() == "local":
+            # Teachers signed in against the school directory use the same restricted
+            # period data as the online app. Keep the laptop database untouched.
+            config = cloud_store.configuration()
+            config.update(mode="online", school_id=db.setting("_school_id"))
+            cloud_store.configure(config)
         if cloud_store.mode() != "online":
-            raise ValueError("Teacher entry is available through the school's online app.")
+            raise ValueError("Connect the school account in Cloud Sync before enabling teacher access.")
         teacher_access = governance.require_bound()
     except ValueError as err:
         auth.sidebar_controls(current_user)
@@ -701,6 +708,26 @@ def classes_students_page():
 
 def subjects_page():
     st.title("Subjects")
+    if cloud_store.mode() == "local":
+        with st.expander("Teacher subject requests"):
+            st.caption("Approve a missing subject here, then assign it to the teacher and republish the period in Cloud Sync.")
+            try:
+                requests = subject_requests.pending()
+                if not requests:
+                    st.info("There are no subject requests awaiting review.")
+                for request in requests:
+                    data = request["payload"]
+                    cls = data["class"]
+                    st.write(f"**{data['name']}** · {data['level']} · {cls['name']} {cls['arm']}")
+                    approve, dismiss = st.columns(2)
+                    if approve.button("Approve subject", key="approve_" + request["key"]):
+                        subject_requests.review(request, True)
+                        st.rerun()
+                    if dismiss.button("Dismiss request", key="dismiss_" + request["key"]):
+                        subject_requests.review(request, False)
+                        st.rerun()
+            except (ValueError, sqlite3.Error) as err:
+                st.warning(f"Could not review subject requests. {err}")
     level = st.radio("Subject list", ["Junior", "Senior"], horizontal=True, key="subjects_level")
     subjects = subjects_for_level(level, active_only=False)
     active_count = sum(bool(item["active"]) for item in subjects)
@@ -872,6 +899,17 @@ def score_entry_page():
     if current_user["role"] != "Administrator":
         identity = {"level": cls["level"], "name": cls["class_name"], "arm": cls["arm"]}
         subjects = [s for s in subjects if governance.can_subject(teacher_access, current_user["id"], identity, s["name"])]
+        with st.expander("Request a missing subject"):
+            st.caption("The administrator reviews and assigns the subject before you can enter scores. Enter only the subject name.")
+            with st.form("request_missing_subject", clear_on_submit=True):
+                requested_name = st.text_input("Subject name", max_chars=80)
+                requested = st.form_submit_button("Send request")
+            if requested:
+                try:
+                    subject_requests.submit(requested_name, class_id, session, term, report_type, current_user)
+                    st.success("Request sent to the administrator.")
+                except ValueError as err:
+                    st.error(str(err))
     if not students:
         st.warning("There are no students available for score entry in this class and report period. A student who already has a report under another class for this period is kept with that original class record.")
         return

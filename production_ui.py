@@ -129,12 +129,21 @@ def school_administration(user):
                 st.caption("Copy this ID into [nobles_sync] school_id in Streamlit Secrets. Then run the production SQL upgrade.")
             return
         st.caption(f"School · {document['payload']['school_name']}")
-        st.code(governance.pin(), language=None)
+        st.caption(f"School reference · {governance.pin()}")
         try:
             governance._require_protocol(store.project_url())
             st.success("Database safeguards are enabled.")
         except ValueError as err:
             st.warning(str(err))
+            with st.expander("What does this mean?", expanded=True):
+                st.write("A one-time update in Supabase enables the school's period access safeguards. "
+                         "It preserves existing student records.")
+                project = store.project_url().removeprefix("https://").split(".")[0]
+                st.link_button("Open school database setup", f"https://supabase.com/dashboard/project/{project}/sql")
+                setup_file = Path(__file__).with_name("supabase_period_publication.sql")
+                st.download_button("Download period-access setup file", setup_file.read_text(encoding="utf-8"),
+                                   file_name=setup_file.name, mime="text/plain")
+                st.caption("In the SQL Editor, open the downloaded file, copy its contents into a new query, and run it.")
             return
         data = document["payload"]
         with st.expander("Academic entry maintenance"):
