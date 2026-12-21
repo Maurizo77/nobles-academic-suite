@@ -13,6 +13,23 @@ import local_vault
 
 
 class TransitionUITests(unittest.TestCase):
+    def test_application_sign_in_shows_one_welcome(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            root = pathlib.Path(folder)
+            with patch.multiple(db, DATA_DIR=root, DB_PATH=root / "test.sqlite3"), \
+                 patch.object(local_vault, "read_connection", return_value=None), \
+                 patch.dict(os.environ, {"NOBLES_SYNC_MODE": "", "NOBLES_IGNORE_HOST_SECRETS": "1"}):
+                db.init_db()
+                db.run("INSERT INTO staff_accounts(username,display_name,password_hash,role) "
+                       "VALUES ('sampleadmin','Sample','test-hash','Administrator')")
+                app = AppTest.from_file(str(pathlib.Path(__file__).resolve().parents[1] / "app.py"))
+                app.secrets = {}
+                app.run(timeout=30)
+                self.assertFalse(app.exception)
+                self.assertEqual(len([m for m in app.markdown if "School reporting made simpler" in m.value]), 1)
+                self.assertEqual(len([t for t in app.title if t.value == "Nobles Academic Suite"]), 1)
+                self.assertTrue({"Administrator", "Teacher", "Sign in"} <= {b.label for b in app.button})
+
     def test_admin_can_review_and_apply_with_sample_data(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
             root = pathlib.Path(folder)

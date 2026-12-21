@@ -162,6 +162,17 @@ st.markdown(
 )
 
 
+st.session_state["_suite_welcome_in_app"] = False
+if not st.session_state.get("nobles_staff_user") and (db.staff_count() or cloud_store.mode() == "online"):
+    st.session_state["_suite_welcome_in_app"] = True
+    with st.container(key="suite_welcome"):
+        st.title(APP_TITLE)
+        with st.container(border=True):
+            st.markdown("**School reporting made simpler**")
+            st.write("Manage classes and student records, collect teacher scores, and prepare printable "
+                     "reports with senior CGPA tracking.")
+            st.caption("Built by ENGR Maurizo · Contact ENGR Maurizo to arrange a school demonstration.")
+
 current_user = auth.require_login()
 teacher_access = None
 if current_user["role"] != "Administrator":
