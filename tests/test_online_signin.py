@@ -22,7 +22,8 @@ class OnlineSignInTests(unittest.TestCase):
             {"id": 1, "username": "admin", "display_name": "Admin", "password_hash": "old", "role": "Administrator", "active": 1},
             {"id": 2, "username": "teacher.one", "display_name": "Teacher One", "password_hash": auth.hash_password("test passphrase 123"), "role": "Teacher", "active": 1},
         ]}}
-        self.cloud_patch = patch.multiple(cloud_store, mode=lambda: "online", get_document=lambda key: self.document)
+        self.cloud_patch = patch.multiple(cloud_store, mode=lambda: "online", get_document=lambda key: self.document,
+                                          login_guard=lambda *args, **kwargs: 0)
         self.cloud_patch.start()
         self.addCleanup(self.cloud_patch.stop)
 
@@ -44,6 +45,7 @@ class OnlineSignInTests(unittest.TestCase):
         from streamlit.testing.v1 import AppTest
 
         app = AppTest.from_string('import auth\nimport streamlit as st\nauth.require_login()\nst.success("Signed in")').run(timeout=30)
+        next(b for b in app.button if b.label == "Teacher").click().run(timeout=30)
         app.text_input[0].set_value("teacher.one")
         app.text_input[1].set_value("test passphrase 123")
         next(b for b in app.button if b.label == "Sign in").click().run(timeout=30)

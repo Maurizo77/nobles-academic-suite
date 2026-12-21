@@ -39,6 +39,7 @@ class TeacherClassPickerTests(unittest.TestCase):
             stack.enter_context(patch.multiple(publications, activate=lambda *args: period, classes=lambda: classes))
             students = stack.enter_context(patch.object(publications, "students", return_value=[]))
 
+            db.init_db()
             app = AppTest.from_file(str(pathlib.Path(__file__).resolve().parents[1] / "app.py"))
             app.secrets = {}
             app.run(timeout=30)

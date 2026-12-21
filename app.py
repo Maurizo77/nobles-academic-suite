@@ -28,6 +28,7 @@ import production_ui
 import sync_worker
 import published_catalog as publications
 import subject_requests
+import school_queries
 from assessment_rules import AFFECTIVE_TRAITS, PSYCHOMOTOR_TRAITS, DOMAIN_TRAITS
 from principal_comments import automatic_principal_comment
 from report_readiness import class_report_readiness
@@ -523,6 +524,24 @@ def online_roster_page():
     if students:
         frame = pd.DataFrame([{"Student": s["name"], "Admission number": s["admission_no"], "Sex": s["sex"]} for s in students])
         st.dataframe(frame, hide_index=True, use_container_width=True)
+
+
+def school_queries_page(user):
+    if user.get("role") != "Administrator":
+        st.error("School queries are available to administrators only.")
+        return
+    st.title("School Queries")
+    if cloud_store.mode() == "online":
+        st.caption("Administrator only · Published school roster")
+        session, term, report_type = render_context("school_queries")
+        if not session or not load_online_period(session, term, report_type):
+            return
+        classes = publications.classes()
+        classes, roster = school_queries.make_roster(classes, publications.students)
+    else:
+        st.caption("Administrator only · Current active laptop roster")
+        classes, roster = school_queries.local_roster()
+    school_queries.render(user, classes, roster)
 
 
 def online_subjects_page():
@@ -1964,11 +1983,11 @@ def main(user: dict):
         if notice := st.session_state.pop("cloud_sync_notice", None):
             st.success(notice)
     if user["role"] == "Administrator" and cloud_store.mode() == "online":
-        pages = ["Dashboard", "Classes & Students", "Subjects", "Score Entry", "Affective & Psychomotor",
+        pages = ["Dashboard", "School Queries", "Classes & Students", "Subjects", "Score Entry", "Affective & Psychomotor",
                  "Staff Accounts", "Cloud Sync", "School Administration"]
     elif user["role"] == "Administrator":
         pages = [
-            "Dashboard", "Classes & Students", "Subjects", "Score Entry", "Affective & Psychomotor",
+            "Dashboard", "School Queries", "Classes & Students", "Subjects", "Score Entry", "Affective & Psychomotor",
             "Score Transfers", "Report Sheets", "Academic History & CGPA", "Staff Accounts", "Cloud Sync",
             "School Administration", "Clear Test Scores", "Settings & Backup",
         ]
@@ -1986,6 +2005,8 @@ def main(user: dict):
                 dashboard()
         else:
             st.error("The dashboard is available to the administrator only.")
+    elif page == "School Queries" and user["role"] == "Administrator":
+        school_queries_page(user)
     elif page == "Classes & Students":
         if user["role"] == "Administrator" and cloud_store.mode() == "online":
             online_roster_page()
