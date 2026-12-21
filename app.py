@@ -9,6 +9,7 @@ import re
 import sqlite3
 from contextlib import nullcontext
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 
 import pandas as pd
@@ -247,7 +248,7 @@ def report_score(score, report_type):
         parts = [score.get("first_score"), score.get("exam_score")]
     if any(part is None for part in parts):
         return None
-    return sum(float(part) for part in parts)
+    return float(sum(Decimal(str(part)) for part in parts))
 
 
 def calculate_result_status(values, any_score_entered, incomplete_assessments, grades):
@@ -782,7 +783,7 @@ def score_entry_page():
                 "Raw total /100": None if online else st.column_config.NumberColumn("Raw total /100", disabled=True, format="%.1f"),
                 **({} if online else {
                     "Added marks": st.column_config.NumberColumn("Added marks", disabled=True, format="%.1f"),
-                    "Adjusted /100": st.column_config.NumberColumn("Adjusted /100", disabled=True, format="%.1f"),
+                    "Adjusted /100": st.column_config.NumberColumn("Adjusted /100", disabled=True, format="%.0f"),
                 }),
             },
             disabled=["_student_id", "Admission No.", "Student Name", *calculated_columns],
@@ -1328,7 +1329,7 @@ def report_sheets_page(user: dict):
     with st.expander(f"Benchmark calculation · {data['benchmark']}%", expanded=True):
         st.caption("For each subject, the lowest complete score is raised to the benchmark when needed. "
                    "One tenth of that increase is added to other scores, with the benchmark as the minimum. "
-                   "The printed report uses the adjusted totals. The original marks remain saved.")
+                   "Final totals are rounded to whole marks. The original marks remain saved.")
         calculations = [{
             "Subject": row["subject"],
             "Original total": number_text(row["raw_total"]) or "—",
@@ -1480,7 +1481,7 @@ def academic_history_page():
             continue
         term_marks.append({
             "Session": item["session"], "Term": item["term"], "Senior class": f"SS{class_number}",
-            "Subject": item["subject"], "Score /100": round(score, 1), "Grade": band["letter"],
+            "Subject": item["subject"], "Score /100": score, "Grade": band["letter"],
             "Credit units": item["credit"], "Grade points": band["points"],
         })
     coverage = {level: len(periods) for level, periods in periods_by_level.items()}

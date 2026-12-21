@@ -128,7 +128,7 @@ body {{ margin: 0; color: #1d2c49; font-family: Arial, Helvetica, sans-serif; fo
 </section>
 <div class="cognitive-title">Cognitive Domain · Subject Results</div>
 <table class="score-table"><colgroup><col style="width:24%"><col style="width:6%"><col style="width:6%"><col style="width:8%"><col style="width:8%"><col style="width:7%"><col style="width:7%"><col style="width:7%"><col style="width:6%"><col style="width:21%"></colgroup><thead><tr><th>Subject</th><th>{score_headers[0]}</th><th>{score_headers[1]}</th><th>Total<br><small>Adj. /100</small></th><th>Class Avg.</th><th>Highest</th><th>Lowest</th><th>Position</th><th>Grade</th><th>Remark</th></tr></thead><tbody>{''.join(score_rows)}</tbody></table>
-<p class="score-note">{_e(raw_mark_label)} marks are raw. Totals and class statistics include the benchmark adjustment.</p>
+<p class="score-note">{_e(raw_mark_label)} marks are raw. Final subject totals include the benchmark adjustment and are rounded to whole marks.</p>
 <section class="lower"><div class="box"><h3>Cognitive Grade Keys</h3><div class="keys">{grade_keys}</div>
 <div class="comment"><h3>Principal Comment</h3><p>{_e(details.get('principal_comment')) or '—'}</p></div></div>
 <div>{''.join(domains) if domains else '<section class="domain"><h3>Affective and Psychomotor Ratings</h3><p>Ratings have not been recorded.</p></section>'}</div></section>

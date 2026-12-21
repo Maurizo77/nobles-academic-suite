@@ -1,6 +1,7 @@
 """Shared assessment limits and report rating fields."""
 
 import math
+from decimal import Decimal, ROUND_HALF_UP
 
 
 AFFECTIVE_TRAITS = [
@@ -37,14 +38,14 @@ def validate_scores(report_type, first, second, exam):
 
 
 def moderate_class_scores(raw_scores, level):
-    """Apply the school's benchmark rule to complete totals for one class and subject."""
-    complete = {int(student_id): float(score) for student_id, score in raw_scores.items() if score is not None}
+    """Apply the benchmark rule and round final subject totals to whole marks."""
+    complete = {int(student_id): Decimal(str(score)) for student_id, score in raw_scores.items() if score is not None}
     if not complete:
         return {}
-    benchmark = 70.0 if level == "Junior" else 60.0
+    benchmark = Decimal(70 if level == "Junior" else 60)
     lowest = min(complete.values())
-    gap = max(0.0, benchmark - lowest)
-    increment = gap / 10.0
+    gap = max(Decimal(0), benchmark - lowest)
+    increment = gap / 10
     adjusted = {}
     for student_id, raw in complete.items():
         if raw == lowest and gap > 0:
@@ -53,5 +54,5 @@ def moderate_class_scores(raw_scores, level):
             value = max(benchmark, raw + increment)
         else:
             value = raw
-        adjusted[student_id] = min(100.0, value)
+        adjusted[student_id] = int(min(Decimal(100), value).quantize(Decimal(1), rounding=ROUND_HALF_UP))
     return adjusted

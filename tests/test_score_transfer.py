@@ -97,7 +97,7 @@ class ScoreTransferTests(unittest.TestCase):
             student["scores"][0].update(first=20, second=35, exam=None)
         transfer.import_class(payload, apply=True)
         self.assertEqual(db.one("SELECT COUNT(*) FROM reports WHERE report_type='Mid-term Report'")[0], 2)
-        self.assertEqual(moderate_class_scores({1: 55, 2: 74, 3: None}, "Junior"), {1: 70, 2: 75.5})
+        self.assertEqual(moderate_class_scores({1: 55, 2: 74, 3: None}, "Junior"), {1: 70, 2: 76})
         self.assertEqual(moderate_class_scores({1: 50, 2: 75}, "Senior"), {1: 60, 2: 76})
 
 
