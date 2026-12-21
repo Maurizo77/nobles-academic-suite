@@ -4,6 +4,8 @@ import json
 import hashlib
 import re
 from contextvars import ContextVar
+from pathlib import Path
+from uuid import UUID
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -20,6 +22,17 @@ class CloudConflict(CloudError):
 _connection = ContextVar("nobles_cloud_connection", default=("", "", "", ""))
 
 
+def deployment_school_id(url):
+    identity_file = Path(__file__).with_name("school_identity.json")
+    if not identity_file.exists():
+        return ""
+    try:
+        identity = json.loads(identity_file.read_text(encoding="utf-8"))
+        return str(UUID(identity["school_id"])) if identity.get("project_url") == url else ""
+    except (ValueError, KeyError, OSError):
+        raise CloudError("The school identity file is invalid.") from None
+
+
 def configure(config):
     _connection.set(("", "", "", ""))
     if not config or not config.get("mode"):
@@ -29,7 +42,10 @@ def configure(config):
     key = str(config.get("secret_key", "")).strip()
     if mode not in {"local", "online"} or not re.fullmatch(r"https://[a-z0-9-]+\.supabase\.co", url) or not key.startswith("sb_secret_"):
         raise CloudError("The Nobles sync configuration needs a valid Supabase project URL, secret key and mode.")
-    _connection.set((mode, url, key, str(config.get("school_id", "")).strip()))
+    school_id = str(config.get("school_id", "")).strip()
+    if mode == "online" and not school_id:
+        school_id = deployment_school_id(url)
+    _connection.set((mode, url, key, school_id))
 
 
 def mode():

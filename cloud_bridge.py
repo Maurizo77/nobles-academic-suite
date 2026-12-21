@@ -24,13 +24,18 @@ def item_key(kind, identity, session, term, report_type, *item):
     return kind + ":" + _hash([identity["level"], identity["name"], identity["arm"], session, term, report_type, *item])
 
 
-def catalog_snapshot():
+def catalog_snapshot(class_ids=None):
     classes = []
+    selected = set(class_ids) if class_ids is not None else None
     for cls in db.rows("SELECT * FROM classes WHERE active=1 ORDER BY level,class_name,arm"):
+        if selected is not None and cls["id"] not in selected:
+            continue
         students = [dict(row) for row in db.rows(
             "SELECT admission_no,name,sex FROM students WHERE class_id=? AND active=1 ORDER BY admission_no COLLATE NOCASE", (cls["id"],))]
         classes.append({"level": cls["level"], "name": cls["class_name"], "arm": cls["arm"],
                         "teacher": cls["class_teacher"], "students": students})
+    if selected is not None and (not selected or len(classes) != len(selected)):
+        raise ValueError("Select at least one active class. The class list may have changed.")
     subjects = [dict(row) for row in db.rows("SELECT level,name,credit FROM subjects WHERE active=1 ORDER BY level,name COLLATE NOCASE")]
     return {"kind": "catalog", "school": db.setting("school_name"), "classes": classes, "subjects": subjects}
 
@@ -85,11 +90,11 @@ def apply_catalog(payload, *, online=False):
                     conn.execute("INSERT INTO students(class_id,admission_no,name,sex) VALUES (?,?,?,?)", (cid, admission, name, student.get("sex", "")))
 
 
-def publish_catalog(expected):
+def publish_catalog(expected, class_ids=None):
     if store.mode() != "local":
         raise ValueError("Publish the school roster from the laptop administrator app.")
     profile = governance.require_bound()
-    catalog = catalog_snapshot()
+    catalog = catalog_snapshot(class_ids)
     if governance.norm(catalog["school"]) != governance.norm(profile["payload"]["school_name"]):
         raise ValueError("The laptop school name differs from its connected school identity. Review School Settings before publishing.")
     revision = store.put_document("catalog", catalog, expected)

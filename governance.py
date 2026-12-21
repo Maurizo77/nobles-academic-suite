@@ -47,7 +47,7 @@ def require_bound():
     return document
 
 
-def create_or_attach(school_name):
+def create_or_attach(school_name, requested_id=None):
     if store.mode() != "local":
         raise ValueError("Set up the school ID from the laptop administrator app.")
     name = school_name.strip()
@@ -58,6 +58,8 @@ def create_or_attach(school_name):
         if data.get("kind") != "governance" or norm(data.get("school_name")) != norm(name):
             raise ValueError("This project belongs to a different school. Check the connection.")
         school_id = data["school_id"]
+        if requested_id and str(UUID(requested_id)) != school_id:
+            raise ValueError("The requested school ID differs from the connected project.")
         if existing_pin and existing_pin != school_id:
             raise ValueError("The laptop is already bound to a different school.")
     else:
@@ -66,7 +68,8 @@ def create_or_attach(school_name):
         catalog = store.get_document("catalog")
         if catalog and norm(catalog["payload"].get("school")) != norm(name):
             raise ValueError("The published roster belongs to a different school.")
-        school_id = str(uuid4())
+        requested_id = requested_id or store.deployment_school_id(store.project_url())
+        school_id = str(UUID(requested_id)) if requested_id else str(uuid4())
         data = {"kind": "governance", "school_id": school_id, "school_name": name,
                 "maintenance": False, "grants": {}, "history": [],
                 "license": {"plan": "Pilot", "status": "pilot", "valid_until": "", "teacher_limit": 0, "reference": ""}}

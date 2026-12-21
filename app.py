@@ -1024,11 +1024,20 @@ def cloud_sync_page():
     try:
         current = cloud_store.get_document("catalog")
         revision = current["revision"] if current else 0
-        consent = st.checkbox("I authorize publishing this school roster to the Nobles Supabase project.")
+        classes = active_classes()
+        teachers = db.rows("SELECT display_name FROM staff_accounts WHERE role='Teacher' AND active=1")
+        matched = [c["id"] for c in classes if c["class_teacher"] and sum(
+            governance.norm(t["display_name"]) == governance.norm(c["class_teacher"]) for t in teachers) == 1]
+        selection = st.multiselect("Classes to publish", [c["id"] for c in classes], default=matched,
+                                   format_func=lambda i: class_label(next(c for c in classes if c["id"] == i)))
+        count = sum(db.one("SELECT COUNT(*) FROM students WHERE class_id=? AND active=1", (i,))[0] for i in selection)
+        st.write(f"Selected · {len(selection)} classes · {count} students")
+        consent = st.checkbox("I authorize publishing these selected classes and their students to Nobles Supabase.",
+                              key="roster_consent_" + "_".join(map(str, sorted(selection))))
         if current:
             st.warning("A cloud roster already exists. Check that this installation contains all intended classes and students before replacing it.")
-        if st.button("Publish current school roster", disabled=not consent):
-            cloud_bridge.publish_catalog(revision)
+        if st.button("Publish selected school roster", disabled=not consent or not selection):
+            cloud_bridge.publish_catalog(revision, selection)
             st.success("School roster published.")
             st.rerun()
         if mode == "local":

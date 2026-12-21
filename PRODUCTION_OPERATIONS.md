@@ -16,7 +16,7 @@ Schedule a short pause in teacher entry. Keep the existing deployment running un
 
 1. On the laptop, open **Settings & Backup → Backup / Restore → Create verified backup now**. Keep a copy on a separate drive.
 2. Open the updated laptop app and select **School Administration → Create or connect school identity**. Confirm the dedicated school's project. Copy the displayed school ID.
-3. In Streamlit's protected Secrets, add `school_id = "THE_DISPLAYED_ID"` under the existing `[nobles_sync]` section. Keep the existing URL, key and mode. Keep the key private.
+3. The included `school_identity.json` pins the Nobles deployment to its project. For a different school's deployment, set `school_id` under that school's `[nobles_sync]` secrets. Keep the URL, key and mode private.
 4. In the dedicated project's Supabase SQL Editor, run `supabase_production_upgrade.sql`. On a brand-new project, run `supabase_setup.sql` first, then the production upgrade. Never rerun the original setup after the upgrade because it replaces the protected write function.
 5. In the laptop app, open **School Administration → Teacher access**. Review the matched class teachers or assign each teacher's classes, subjects and ratings manually. Granting all subjects is optional and requires confirmation.
 6. Deploy the updated application to Streamlit only after the SQL and school ID are ready. Sign in as administrator and teacher, confirm the intended class access, and use synthetic marks for a complete submission and laptop receipt check before reopening entry.
