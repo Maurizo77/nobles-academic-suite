@@ -1,12 +1,16 @@
 """Store the laptop's Supabase connection in Windows Credential Manager."""
 
 import ctypes
+import hashlib
 import json
 import os
 from ctypes import wintypes
 
 
 TARGET = "Nobles Academic Suite/Supabase"
+if os.environ.get("NOBLES_DATA_DIR", "").strip():
+    import database as db
+    TARGET += "/" + hashlib.sha256(str(db.DATA_DIR.resolve()).casefold().encode()).hexdigest()[:24]
 
 
 class Credential(ctypes.Structure):

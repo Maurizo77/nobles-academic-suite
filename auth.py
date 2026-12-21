@@ -25,6 +25,11 @@ _SESSION_USER_KEY = "nobles_staff_user"
 _LOGIN_FAILURES_KEY = "nobles_login_failures"
 _LOGIN_LOCK_KEY = "nobles_login_locked_until"
 _USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9._-]{3,40}$")
+_DUMMY_PASSWORD_HASH = "pbkdf2_sha256$600000$" + "00" * 16 + "$" + "00" * 32
+
+
+def _credential_tag(encoded):
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def hash_password(password: str) -> str:
@@ -126,11 +131,13 @@ def _setup_first_local_admin() -> None:
         except (ValueError, sqlite3.IntegrityError) as err:
             st.error(str(err) if str(err) else "That username is already in use.")
             return
+        account = db.staff_by_username(username)
         st.session_state[_SESSION_USER_KEY] = {
-            "id": db.staff_by_username(username)["id"],
+            "id": account["id"],
             "username": username.strip().lower(),
             "display_name": name.strip() or username.strip(),
             "role": "Administrator",
+            "credential_tag": _credential_tag(account["password_hash"]),
         }
         st.success("Administrator account created.")
         st.rerun()
@@ -152,22 +159,33 @@ def _login_form() -> None:
         st.warning(f"Too many unsuccessful attempts. Try again in {remaining} seconds.")
         return
     with st.form("staff_login"):
-        username = st.text_input("School username")
+        username = st.text_input("School username", max_chars=100)
         password = st.text_input("Password", type="password")
         submitted = st.form_submit_button("Sign in", type="primary")
     if not submitted:
         return
     try:
+        if cloud_store.mode() == "online":
+            wait = cloud_store.login_guard(username)
+            if wait:
+                st.warning(f"Sign-in is temporarily paused. Try again in {wait} seconds.")
+                return
         account = authenticate_staff(username, password)
     except (ValueError, sqlite3.Error):
         st.error("The staff directory is temporarily unavailable. Please try again or contact the administrator.")
         return
     if account:
+        if cloud_store.mode() == "online":
+            try:
+                cloud_store.login_guard(username, success=True)
+            except ValueError:
+                pass
         st.session_state[_SESSION_USER_KEY] = {
             "id": account["id"],
             "username": account["username"],
             "display_name": account["display_name"] or account["username"],
             "role": account["role"],
+            "credential_tag": _credential_tag(account["password_hash"]),
         }
         st.session_state[_LOGIN_FAILURES_KEY] = 0
         st.session_state.pop(_LOGIN_LOCK_KEY, None)
@@ -203,7 +221,8 @@ def authenticate_staff(username: str, password: str):
                 account = None
     else:
         account = db.staff_by_username(username)
-    if not account or not account["active"] or not verify_password(password, account["password_hash"]):
+    valid = verify_password(password, account["password_hash"] if account and account["active"] else _DUMMY_PASSWORD_HASH)
+    if not account or not account["active"] or not valid:
         return None
     if document:
         cloud_bridge.cache_staff_document(document)
@@ -228,7 +247,9 @@ def require_login() -> dict:
     session_user = st.session_state.get(_SESSION_USER_KEY)
     if session_user:
         account = db.staff_by_id(int(session_user.get("id", 0)))
-        if account and account["active"]:
+        if account and account["active"] and hmac.compare_digest(
+            session_user.get("credential_tag", ""), _credential_tag(account["password_hash"])
+        ):
             return {
                 "id": account["id"],
                 "username": account["username"],
@@ -243,7 +264,7 @@ def require_login() -> dict:
 def sidebar_controls(user: dict) -> None:
     st.sidebar.caption(f"Signed in: {user['display_name']} · {user['role']}")
     if st.sidebar.button("Sign out", key="staff_sign_out"):
-        st.session_state.pop(_SESSION_USER_KEY, None)
+        clear_session()
         st.rerun()
     with st.sidebar.expander("Change my password"):
         with st.form("change_my_password"):
@@ -262,11 +283,21 @@ def sidebar_controls(user: dict) -> None:
                 st.sidebar.error("The new passwords do not match.")
             else:
                 try:
-                    db.update_staff_password(int(user["id"]), hash_password(new))
+                    import cloud_store
+                    if cloud_store.mode() == "online":
+                        import cloud_bridge
+                        cloud_bridge.change_staff("update", staff_id=int(user["id"]), password_hash=hash_password(new))
+                    else:
+                        db.update_staff_password(int(user["id"]), hash_password(new))
                     st.sidebar.success("Password updated.")
                     st.rerun()
                 except ValueError as err:
                     st.sidebar.error(str(err))
+
+
+def clear_session() -> None:
+    """End the current sign-in and discard any cached entry drafts."""
+    st.session_state.clear()
 
 
 def _suggest_teacher_username(name: str, used: set[str]) -> str:

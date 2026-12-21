@@ -37,6 +37,15 @@ def validate_scores(report_type, first, second, exam):
             raise ValueError(f"{label} must be a number from 0 to {maximum}.")
 
 
+def complete_total(score, report_type):
+    if score is None:
+        return None
+    parts = (score.get("first_score"), score.get("second_score" if report_type == "Mid-term Report" else "exam_score"))
+    if any(part is None for part in parts):
+        return None
+    return float(sum(Decimal(str(part)) for part in parts))
+
+
 def moderate_class_scores(raw_scores, level):
     """Apply the benchmark rule and round final subject totals to whole marks."""
     complete = {int(student_id): Decimal(str(score)) for student_id, score in raw_scores.items() if score is not None}

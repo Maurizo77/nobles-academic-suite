@@ -2,9 +2,13 @@
 
 import hashlib
 import json
+import threading
+import time
+from functools import lru_cache
 
 import cloud_store as store
 import database as db
+import governance
 from assessment_rules import DOMAIN_TRAITS, validate_scores
 
 
@@ -82,22 +86,38 @@ def apply_catalog(payload, *, online=False):
 
 
 def publish_catalog(expected):
-    revision = store.put_document("catalog", catalog_snapshot(), expected)
-    if store.mode() == "online":
-        db.set_setting("_cloud_catalog_revision", str(revision))
+    if store.mode() != "local":
+        raise ValueError("Publish the school roster from the laptop administrator app.")
+    profile = governance.require_bound()
+    catalog = catalog_snapshot()
+    if governance.norm(catalog["school"]) != governance.norm(profile["payload"]["school_name"]):
+        raise ValueError("The laptop school name differs from its connected school identity. Review School Settings before publishing.")
+    revision = store.put_document("catalog", catalog, expected)
     return revision
 
 
+@lru_cache(maxsize=4)
+def _catalog_at_revision(project, revision):
+    document = store.get_document("catalog")
+    if not document or document["revision"] != revision:
+        raise store.CloudConflict("The school roster changed. Refresh the page and try again.")
+    return document["payload"]
+
+
 def prepare_online():
-    """Refresh the online cache from the authoritative catalog and staff documents."""
-    catalog = store.get_document("catalog")
-    if catalog and str(catalog["revision"]) != db.setting("_cloud_catalog_revision"):
-        apply_catalog(catalog["payload"], online=True)
-        db.set_setting("_cloud_catalog_revision", str(catalog["revision"]))
-    staff = store.get_document("staff")
-    if staff and str(staff["revision"]) != db.setting("_cloud_staff_revision"):
+    """Refresh the online cache only when the authoritative documents change."""
+    revision = store.get_revision("catalog")
+    catalog = _catalog_at_revision(store.project_url(), revision) if revision else None
+    if catalog and str(revision) != db.setting("_cloud_catalog_revision"):
+        apply_catalog(catalog, online=True)
+        db.set_setting("_cloud_catalog_revision", str(revision))
+    staff_revision = store.get_revision("staff")
+    if staff_revision and str(staff_revision) != db.setting("_cloud_staff_revision"):
+        staff = store.get_document("staff")
+        if not staff or staff["revision"] != staff_revision:
+            raise store.CloudConflict("The staff directory changed. Refresh the page and try again.")
         cache_staff_document(staff)
-    return catalog["payload"] if catalog else None
+    return catalog
 
 
 def cache_staff_document(document):
@@ -119,6 +139,7 @@ def _apply_staff(payload, revision=None):
 
 
 def enable_staff_storage():
+    governance.require_bound()
     if store.get_document("staff"):
         raise store.CloudConflict("Online staff storage is already enabled.")
     accounts = [dict(r) for r in db.rows("SELECT id,username,display_name,password_hash,role,active FROM staff_accounts ORDER BY id")]
@@ -131,6 +152,7 @@ def publish_active_teachers():
     """Copy active laptop teachers to cloud storage, preserving existing accounts."""
     if store.mode() != "local":
         raise ValueError("Publish teacher accounts from the laptop administrator app.")
+    governance.require_bound()
     doc = store.get_document("staff")
     if not doc or doc["payload"].get("kind") != "staff":
         raise ValueError("Enable online staff storage in the online app first.")
@@ -158,17 +180,21 @@ def publish_active_teachers():
         existing[username] = account
     if additions:
         accounts.extend(additions)
+        governance.check_seats(accounts)
         store.put_document("staff", payload, doc["revision"])
     return len(additions), len(teachers) - len(additions)
 
 
 def change_staff(operation, **fields):
     """Persist an authorized online staff change with optimistic concurrency."""
+    if store.mode() == "online":
+        governance.require_bound()
     doc = store.get_document("staff")
     if not doc:
         raise ValueError("Enable secure online staff storage in Cloud Sync first.")
     payload = doc["payload"]
     accounts = payload["accounts"]
+    old_teacher_count = sum(a.get("role") == "Teacher" and bool(a.get("active")) for a in accounts)
     if operation == "create_many":
         incoming = fields["accounts"]
         usernames = {_norm(a["username"]) for a in accounts}
@@ -183,6 +209,7 @@ def change_staff(operation, **fields):
              "password_hash": a["password_hash"], "role": "Teacher", "active": 1, "id": next_id + index}
             for index, a in enumerate(incoming)
         )
+        governance.check_seats(accounts)
         store.put_document("staff", payload, doc["revision"])
         _apply_staff(payload)
         return None
@@ -198,6 +225,8 @@ def change_staff(operation, **fields):
         if "username" in fields and any(a["id"] != account["id"] and _norm(a["username"]) == _norm(fields["username"]) for a in accounts):
             raise ValueError("That username is already in use.")
         account.update(fields)
+    if sum(a.get("role") == "Teacher" and bool(a.get("active")) for a in accounts) > old_teacher_count:
+        governance.check_seats(accounts)
     store.put_document("staff", payload, doc["revision"])
     _apply_staff(payload)
     return account["id"]
@@ -271,8 +300,9 @@ def validate_online_payload(payload, data=None):
     return payload
 
 
-def save_online_scores(class_id, subject_id, session, term, report_type, values, expected):
+def save_online_scores(class_id, subject_id, session, term, report_type, values, expected, *, staff_id, administrator=False):
     payload = validate_online_payload(score_document(class_id, subject_id, session, term, report_type, values))
+    governance.require_payload(staff_id, administrator, payload)
     return store.put_document(score_key(class_id, subject_id, session, term, report_type), payload, expected)
 
 
@@ -290,7 +320,7 @@ def apply_ratings(key, revision, payload, *, replace=False, cache=False):
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("CREATE TABLE IF NOT EXISTS cloud_receipts (key TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL)")
         receipt = conn.execute("SELECT * FROM cloud_receipts WHERE key=?", (key,)).fetchone()
-        if receipt and receipt["revision"] == revision and not cache:
+        if receipt and receipt["revision"] >= revision and not cache:
             return False
         previous = {_norm(r["admission_no"]): r.get("rating") for r in json.loads(receipt["payload"])["rows"]} if receipt and not cache else {}
         roster = {_norm(r["admission_no"]): r for r in conn.execute("SELECT id,admission_no,name FROM students WHERE class_id=?", (cls["id"],))}
@@ -316,6 +346,7 @@ def apply_ratings(key, revision, payload, *, replace=False, cache=False):
                 conn.execute("INSERT INTO ratings(report_id,domain,trait,rating) VALUES (?,?,?,?) "
                              "ON CONFLICT(report_id,domain,trait) DO UPDATE SET rating=excluded.rating", (rid, payload["domain"], payload["trait"], value))
         if not cache:
+            db.audit(conn, payload.get("submitted_by", "cloud"), "ratings_imported", {"key": key, "revision": revision})
             conn.execute("INSERT INTO cloud_receipts(key,revision,payload) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET revision=excluded.revision,payload=excluded.payload",
                          (key, revision, json.dumps(payload, ensure_ascii=False)))
     return True
@@ -353,8 +384,9 @@ def rating_document(class_id, session, term, report_type, domain, trait, student
             "domain": domain, "trait": trait, "rows": rows}
 
 
-def save_online_ratings(class_id, session, term, report_type, domain, trait, students, values, expected):
+def save_online_ratings(class_id, session, term, report_type, domain, trait, students, values, expected, *, staff_id, administrator=False):
     payload = validate_online_payload(rating_document(class_id, session, term, report_type, domain, trait, students, values))
+    governance.require_payload(staff_id, administrator, payload)
     return store.put_document(rating_key(class_id, session, term, report_type, domain, trait), payload, expected)
 
 
@@ -376,6 +408,7 @@ def entry_keys(payload):
 
 def load_entry_draft(scope, key):
     """Load the draft and the submitted version without sending anything to the laptop."""
+    store.expire_drafts()
     draft = store.get_document(scope + key)
     submitted = store.get_document(key)
     draft_revision = draft["revision"] if draft else 0
@@ -386,14 +419,16 @@ def load_entry_draft(scope, key):
     if draft_data and not already_sent:
         return {"payload": draft_data["data"], "draft_revision": draft_revision,
                 "base_revision": draft_data["base_revision"], "owner_id": draft_data["owner_id"], "submitted": False}
-    payload = submission_data if submission_data.get("kind") in {"scores", "ratings"} else None
-    return {"payload": payload, "draft_revision": draft_revision, "base_revision": submitted_revision,
+    pending = submission_data.get("kind") in {"scores", "ratings"}
+    return {"payload": None, "draft_revision": draft_revision, "base_revision": submitted_revision,
             "owner_id": draft_data.get("owner_id") if draft_data else None,
-            "submitted": already_sent or bool(payload) or submission_data.get("kind") == "ack"}
+            "expired": bool(draft and draft["payload"].get("kind") == "draft_expired"),
+            "submitted": already_sent or pending or submission_data.get("kind") == "ack"}
 
 
 def save_entry_draft(payload, expected, base_revision, owner_id, administrator=False, catalog=None):
     """Save an editable draft independently of the submission watched by the laptop."""
+    governance.require_payload(owner_id, administrator, payload)
     scope, key, draft_key = entry_keys(payload)
     current = store.get_document(draft_key)
     if (current["revision"] if current else 0) != expected:
@@ -433,6 +468,10 @@ def submit_entry_draft(document):
     existing = submitted["payload"] if submitted else {}
     actual = submitted["revision"] if submitted else 0
     if existing.get("draft_revision") == revision:
+        try:
+            store.put_document(draft_key, {"kind": "draft_ack"}, revision)
+        except store.CloudConflict:
+            pass
         return False
     expected = draft["base_revision"]
     # A laptop receipt may have advanced the submission without changing its scores.
@@ -440,7 +479,12 @@ def submit_entry_draft(document):
         expected = actual
     if actual != expected:
         raise store.CloudConflict("A newer submission exists. Reload and review the entry before sending.")
-    store.put_document(key, {**payload, "draft_key": draft_key, "draft_revision": revision}, expected)
+    store.put_document(key, {**payload, "draft_key": draft_key, "draft_revision": revision,
+                             "submitted_by": draft["owner_id"]}, expected)
+    try:
+        store.put_document(draft_key, {"kind": "draft_ack"}, revision)
+    except store.CloudConflict:
+        pass  # Preserve a newer edit. The queued submission has its own copy.
     return True
 
 
@@ -450,6 +494,7 @@ def submit_class_drafts(class_id, session, term, report_type, owner_id, administ
         if not administrator and doc["payload"]["owner_id"] != owner_id:
             continue
         try:
+            governance.require_payload(owner_id, administrator, doc["payload"]["data"])
             sent += int(submit_entry_draft(doc))
         except ValueError as err:
             errors.append(str(err))
@@ -508,7 +553,7 @@ def apply_scores(key, revision, payload, *, replace=False, cache=False):
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("CREATE TABLE IF NOT EXISTS cloud_receipts (key TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL)")
         receipt = conn.execute("SELECT * FROM cloud_receipts WHERE key=?", (key,)).fetchone()
-        if receipt and receipt["revision"] == revision and not cache:
+        if receipt and receipt["revision"] >= revision and not cache:
             return False
         previous = { _norm(r["admission_no"]): (r.get("first"), r.get("second"), r.get("exam"))
                      for r in json.loads(receipt["payload"])["rows"] } if receipt and not cache else {}
@@ -538,21 +583,57 @@ def apply_scores(key, revision, payload, *, replace=False, cache=False):
                 conn.execute("INSERT INTO scores(report_id,subject_id,first_score,second_score,exam_score) VALUES (?,?,?,?,?) "
                              "ON CONFLICT(report_id,subject_id) DO UPDATE SET first_score=excluded.first_score,second_score=excluded.second_score,exam_score=excluded.exam_score",
                              (rid, subjects[0]["id"], *merged))
+        db.recalculate_adjustments(conn, cls["id"], payload["session"], payload["term"], payload["report_type"], subjects[0]["id"])
         if not cache:
+            db.audit(conn, payload.get("submitted_by", "cloud"), "scores_imported", {"key": key, "revision": revision})
             conn.execute("INSERT INTO cloud_receipts(key,revision,payload) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET revision=excluded.revision,payload=excluded.payload",
                          (key, revision, json.dumps(payload, ensure_ascii=False)))
     return True
 
 
-def sync_downloads():
+_sync_lock = threading.Lock()
+_last_sync = 0.0
+_last_errors = []
+_sync_cursor = {"score:": 0, "rating:": 0}
+
+
+def sync_downloads(*, force=False):
+    """Coalesce administrator polling in this process."""
+    global _last_sync, _last_errors
+    if not _sync_lock.acquire(blocking=False):
+        return 0, []
+    try:
+        if not force and time.monotonic() - _last_sync < 15:
+            return 0, _last_errors
+        result = _sync_downloads()
+        _last_sync, _last_errors = time.monotonic(), result[1]
+        return result
+    finally:
+        _sync_lock.release()
+
+
+def _sync_downloads():
     """Import cloud submissions, then erase their cloud payload after a durable local commit."""
     imported, errors = 0, []
+    policy = governance.require_bound()
+    governance._require_protocol(store.project_url())
+    store.expire_drafts()
+    if policy and policy["payload"].get("maintenance"):
+        return imported, errors
     catalog = store.get_document("catalog")
     if catalog and str(catalog["revision"]) != db.setting("_cloud_local_catalog_revision"):
         apply_catalog(catalog["payload"])
         db.set_setting("_cloud_local_catalog_revision", str(catalog["revision"]))
     for prefix, kind, apply in (("score:", "scores", apply_scores), ("rating:", "ratings", apply_ratings)):
-        for doc in store.list_documents(prefix, kind):
+        documents = store.list_documents(prefix, kind)
+        if not documents:
+            _sync_cursor[prefix] = 0
+            continue
+        start = _sync_cursor[prefix] % len(documents)
+        ordered = documents[start:] + documents[:start]
+        batch = ordered[:40]
+        _sync_cursor[prefix] = (start + len(batch)) % len(documents)
+        for doc in batch:
             try:
                 changed = apply(doc["key"], doc["revision"], doc["payload"])
                 acknowledge_submission(doc)

@@ -21,8 +21,11 @@ import database as db
 import score_transfer
 import cloud_bridge
 import cloud_store
+import governance
 import local_vault
-from assessment_rules import AFFECTIVE_TRAITS, PSYCHOMOTOR_TRAITS, DOMAIN_TRAITS, moderate_class_scores
+import backup_service
+import production_ui
+from assessment_rules import AFFECTIVE_TRAITS, PSYCHOMOTOR_TRAITS, DOMAIN_TRAITS
 from principal_comments import automatic_principal_comment
 from report_readiness import class_report_readiness
 from reporting import render_report, render_report_batch
@@ -35,6 +38,14 @@ TERMS = ["First Term", "Second Term", "Third Term"]
 REPORT_TYPES = ["Term Report", "Mid-term Report"]
 
 st.set_page_config(page_title=f"{APP_TITLE} by {DEVELOPER}", page_icon="🎓", layout="wide", initial_sidebar_state="expanded")
+
+
+@st.cache_resource
+def initialize_database(schema_version):
+    db.init_db()
+    return True
+
+
 try:
     sync_config = dict(st.secrets.get("nobles_sync", {}))
 except Exception:
@@ -42,15 +53,26 @@ except Exception:
 online_catalog = None
 if os.getenv("NOBLES_SYNC_MODE"):
     sync_config = {"mode": os.getenv("NOBLES_SYNC_MODE"), "url": os.getenv("NOBLES_SYNC_URL", ""),
-                   "secret_key": os.getenv("NOBLES_SYNC_SECRET_KEY", "")}
+                   "secret_key": os.getenv("NOBLES_SYNC_SECRET_KEY", ""), "school_id": os.getenv("NOBLES_SCHOOL_ID", "")}
 try:
     cloud_store.configure(sync_config)
-    db.init_db()
+    initialize_database(2)
     if not cloud_store.mode():
         laptop_config = local_vault.read_connection()
         if laptop_config:
             cloud_store.configure(laptop_config)
+    school_profile = None
+    startup_cloud_warning = ""
+    if cloud_store.mode():
+        try:
+            school_profile = governance.check_binding()
+        except cloud_store.CloudError as err:
+            if cloud_store.mode() == "online":
+                raise
+            startup_cloud_warning = str(err)
     if cloud_store.mode() == "online":
+        if school_profile and cloud_store.school_pin() and db.setting("school_name") != school_profile["payload"]["school_name"]:
+            db.set_setting("school_name", school_profile["payload"]["school_name"])
         online_catalog = cloud_bridge.prepare_online()
 except (sqlite3.Error, OSError, ValueError) as err:
     logging.exception("The Nobles Academic database could not be opened during startup.")
@@ -92,6 +114,16 @@ st.markdown(
 
 
 current_user = auth.require_login()
+teacher_access = None
+if current_user["role"] != "Administrator":
+    try:
+        if cloud_store.mode() != "online":
+            raise ValueError("Teacher entry is available through the school's online app.")
+        teacher_access = governance.require_bound()
+    except ValueError as err:
+        auth.sidebar_controls(current_user)
+        st.warning(str(err))
+        st.stop()
 
 
 def as_dict(row):
@@ -122,8 +154,13 @@ def select_class(label="Class and arm", level=None, key="class_select", include_
         choices = [dict(row) for row in db.rows(sql + " ORDER BY level,class_name,arm", params)]
     else:
         choices = active_classes(level)
+    if current_user["role"] != "Administrator":
+        choices = [c for c in choices if governance.can_class(
+            teacher_access, current_user["id"], {"level": c["level"], "name": c["class_name"], "arm": c["arm"]},
+            ratings=key == "skills_class")]
     if not choices:
-        st.info("Create a class and arm first in **Classes & Students**.")
+        st.info("No classes are assigned to this account. Ask the administrator to assign your class and subjects."
+                if current_user["role"] != "Administrator" else "Create a class and arm first in **Classes & Students**.")
         return None
     ids = [item["id"] for item in choices]
     return st.selectbox(label, ids, format_func=lambda value: class_label(next(x for x in choices if x["id"] == value)), key=key)
@@ -655,7 +692,7 @@ def autosave_online_entry(state, values, build_payload):
                 revision, base = cloud_bridge.save_entry_draft(payload, state["draft_revision"], state["base_revision"],
                                                                current_user["id"], current_user["role"] == "Administrator", online_catalog)
                 state.update(draft_revision=revision, base_revision=base, saved_values=values,
-                             owner_id=state["owner_id"] or current_user["id"], submitted=False)
+                             owner_id=state["owner_id"] or current_user["id"], submitted=False, expired=False)
                 for field in ("pending_values", "failed_values", "save_error"):
                     state.pop(field, None)
             except (ValueError, sqlite3.Error) as err:
@@ -663,7 +700,9 @@ def autosave_online_entry(state, values, build_payload):
                 state["save_error"] = str(err)
                 st.error(f"This edit has not been saved. {err}")
     if "pending_values" not in state:
-        if state["submitted"]:
+        if state.get("expired"):
+            st.warning("This unsubmitted draft expired after seven days. Enter the marks again.")
+        elif state["submitted"]:
             st.caption("This entry has been sent or received. New edits save as a draft.")
         elif state["draft_revision"]:
             st.caption("Draft saved online. Finish the cell with Enter or Tab to save each change.")
@@ -680,7 +719,7 @@ def send_class_entries(class_id, session, term, report_type):
     pending = any(isinstance(value, dict) and value.get("scope") == scope and ("pending_values" in value or value.get("invalid"))
                   for key, value in st.session_state.items() if key.startswith(user_prefix))
     st.divider()
-    st.caption("Send the saved scores and ratings for this class and period when you are ready for the laptop to receive them.")
+    st.caption("Send the saved scores and ratings for this class and period when you are ready for the laptop to receive them. Unsubmitted drafts expire after seven days without an edit.")
     if pending:
         st.warning("Some edits have not saved. Return to those entries and retry or reload them before sending.")
     label = "Send saved class entries to laptop" if current_user["role"] == "Administrator" else "Send my saved class entries to laptop"
@@ -703,6 +742,12 @@ def send_class_entries(class_id, session, term, report_type):
 
 def score_entry_page():
     st.title("Score Entry")
+    try:
+        if cloud_store.mode() == "online":
+            governance.require_writable()
+    except ValueError as err:
+        st.warning(str(err))
+        return
     session, term, report_type = render_context("score")
     if session is None:
         return
@@ -712,6 +757,9 @@ def score_entry_page():
     cls = as_dict(db.one("SELECT * FROM classes WHERE id=?", (class_id,)))
     students = students_for_score_entry(class_id, session, term, report_type)
     subjects = subjects_for_level(cls["level"])
+    if current_user["role"] != "Administrator":
+        identity = {"level": cls["level"], "name": cls["class_name"], "arm": cls["arm"]}
+        subjects = [s for s in subjects if governance.can_subject(teacher_access, current_user["id"], identity, s["name"])]
     if not students:
         st.warning("There are no students available for score entry in this class and report period. A student who already has a report under another class for this period is kept with that original class record.")
         return
@@ -745,9 +793,10 @@ def score_entry_page():
         score_by_student[int(row["student_id"])] = dict(row)
     if online:
         score_by_student = entry["initial_values"]
-    adjusted_scores = {} if online else moderate_class_scores(
-        {sid: report_score(score, report_type) for sid, score in score_by_student.items()}, cls["level"]
-    )
+    adjusted_scores = {} if online else {r["student_id"]: r["total"] for r in db.rows(
+        "SELECT r.student_id,a.total FROM reports r JOIN adjusted_scores a ON a.report_id=r.id "
+        "WHERE r.class_id_snapshot=? AND a.subject_id=? AND r.session=? AND r.term=? AND r.report_type=?",
+        (class_id, subject_id, session, term, report_type))}
     rows = []
     for student in students:
         old = score_by_student.get(student["id"], {})
@@ -948,11 +997,12 @@ def cloud_sync_page():
                     st.rerun()
         except ValueError as err:
             st.error(str(err))
+        return
     else:
         st.caption("Keep this administrator app open and connected to the internet to receive teacher submissions automatically.")
         if st.button("Check for submissions now"):
             try:
-                count, errors = cloud_bridge.sync_downloads()
+                count, errors = cloud_bridge.sync_downloads(force=True)
                 st.success(f"Received {count} submission(s).")
                 for error in errors:
                     st.warning(error["message"])
@@ -993,6 +1043,9 @@ def cloud_sync_page():
                         confirmed = st.checkbox("Replace differing laptop values with this submission", key=f"cloud_replace_{doc['key']}")
                         if st.button("Import reviewed submission", key=f"cloud_import_{doc['key']}"):
                             try:
+                                policy = governance.require_bound()
+                                if policy["payload"].get("maintenance"):
+                                    raise ValueError("Resume academic entry before importing submissions.")
                                 apply = cloud_bridge.apply_scores if payload["kind"] == "scores" else cloud_bridge.apply_ratings
                                 apply(doc["key"], doc["revision"], payload, replace=confirmed)
                                 cloud_bridge.acknowledge_submission(doc)
@@ -1006,6 +1059,12 @@ def cloud_sync_page():
 
 def skills_ratings_page():
     st.title("Affective & Psychomotor")
+    try:
+        if cloud_store.mode() == "online":
+            governance.require_writable()
+    except ValueError as err:
+        st.warning(str(err))
+        return
     st.caption("Record each student's observed skills and behaviour. Saved ratings appear on their report sheet.")
     session, term, report_type = render_context("skills")
     if session is None:
@@ -1149,17 +1208,13 @@ def report_data(student_id, session, term, report_type):
         "WHERE sc.report_id=? ORDER BY sub.name COLLATE NOCASE", (report_id,),
     ) if int(row["id"]) in scores] if report_id else []
     marks = db.rows(
-        "SELECT r.student_id,sc.subject_id,sc.first_score,sc.second_score,sc.exam_score FROM reports r "
-        "JOIN scores sc ON sc.report_id=r.id WHERE r.class_id_snapshot=? AND r.session=? AND r.term=? AND r.report_type=?",
+        "SELECT r.student_id,adj.subject_id,adj.total FROM reports r "
+        "JOIN adjusted_scores adj ON adj.report_id=r.id WHERE r.class_id_snapshot=? AND r.session=? AND r.term=? AND r.report_type=?",
         (report_class_id, session, term, report_type),
     ) if report_class_id else []
-    raw_by_subject = {}
+    adjusted_by_subject = {}
     for mark in marks:
-        raw_by_subject.setdefault(int(mark["subject_id"]), {})[int(mark["student_id"])] = report_score(dict(mark), report_type)
-    adjusted_by_subject = {
-        subject_id: moderate_class_scores(raw, report_level)
-        for subject_id, raw in raw_by_subject.items()
-    }
+        adjusted_by_subject.setdefault(int(mark["subject_id"]), {})[int(mark["student_id"])] = mark["total"]
     grade_list = grade_rows()
     result_rows = []
     values = []
@@ -1443,37 +1498,19 @@ def academic_history_page():
     all_marks = [dict(row) for row in db.rows(
         "SELECT r.id report_id,r.student_id,r.session,r.term,r.report_type,r.class_id_snapshot,"
         "r.class_level_snapshot,r.class_name_snapshot,sc.subject_id,sub.name subject,sub.credit,"
-        "sc.first_score,sc.second_score,sc.exam_score "
+        "adj.total adjusted_total "
         "FROM reports r JOIN scores sc ON sc.report_id=r.id JOIN subjects sub ON sub.id=sc.subject_id "
+        "LEFT JOIN adjusted_scores adj ON adj.report_id=sc.report_id AND adj.subject_id=sc.subject_id "
         "WHERE r.report_type='Term Report'"
     )]
-    cohorts = {}
-    for item in all_marks:
-        if item["class_level_snapshot"] != "Senior" or senior_class_number(item["class_name_snapshot"]) is None:
-            continue
-        raw = report_score(item, "Term Report")
-        if raw is None:
-            continue
-        cohort_key = (item["class_id_snapshot"], item["session"], item["term"], item["subject_id"])
-        cohorts.setdefault(cohort_key, {})[item["student_id"]] = raw
-    adjusted_cohorts = {key: moderate_class_scores(raw, "Senior") for key, raw in cohorts.items()}
-    adjusted_by_report_subject = {}
-    for item in all_marks:
-        if item["class_level_snapshot"] != "Senior" or senior_class_number(item["class_name_snapshot"]) is None:
-            continue
-        cohort_key = (item["class_id_snapshot"], item["session"], item["term"], item["subject_id"])
-        adjusted = adjusted_cohorts.get(cohort_key, {})
-        if item["student_id"] in adjusted:
-            adjusted_by_report_subject[(item["report_id"], item["subject_id"])] = adjusted[item["student_id"]]
-
     grades = grade_rows()
     term_marks = []
     periods_by_level = {1: set(), 2: set(), 3: set()}
     student_marks = [item for item in all_marks if item["student_id"] == student_id]
     for item in student_marks:
         class_number = senior_class_number(item["class_name_snapshot"])
-        score = adjusted_by_report_subject.get((item["report_id"], item["subject_id"]))
-        if class_number is None or score is None:
+        score = item["adjusted_total"]
+        if item["class_level_snapshot"] != "Senior" or class_number is None or score is None:
             continue
         periods_by_level[class_number].add((item["session"], item["term"]))
         band = grade_for(score, grades)
@@ -1635,27 +1672,23 @@ def settings_page(user: dict):
                 st.error(str(err))
 
     with tab3:
-        st.write("Download a copy of the complete school database. Keep a backup somewhere separate from this laptop.")
-        if db.DB_PATH.exists():
-            st.download_button("Download database backup", db.DB_PATH.read_bytes(), "nobles_academic_backup.sqlite3", "application/octet-stream")
-        restored = st.file_uploader("Restore from a Nobles Academic SQLite backup", type=["sqlite3", "db"], key="db_restore")
-        if restored and st.button("Validate and restore backup", type="primary"):
-            temp_path = db.DATA_DIR / "restore_check.sqlite3"
-            try:
-                temp_path.write_bytes(restored.getvalue())
-                check = sqlite3.connect(temp_path)
-                integrity = check.execute("PRAGMA integrity_check").fetchone()[0]
-                has_tables = check.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='students'").fetchone()[0]
-                check.close()
-                if integrity != "ok" or not has_tables:
-                    raise ValueError("That file is not a readable Nobles Academic database backup.")
-                temp_path.replace(db.DB_PATH)
-                st.success("Database restored. Reload the app to view the restored school data.")
-                st.rerun()
-            except Exception as err:
-                st.error(f"Backup restore failed: {err}")
-            finally:
-                temp_path.unlink(missing_ok=True)
+        production_ui.backup_controls(user)
+        if cloud_store.mode() != "online":
+            with st.expander("Recent administrator activity"):
+                events = [dict(r) for r in db.rows(
+                    "SELECT occurred_at,actor,action,details FROM audit_events ORDER BY id DESC LIMIT 100")]
+                if events:
+                    st.dataframe(events, hide_index=True, use_container_width=True)
+                else:
+                    st.caption("No recorded activity yet.")
+
+
+@st.fragment(run_every="1h")
+def local_backup_watch():
+    try:
+        backup_service.backup_if_due()
+    except (ValueError, OSError, sqlite3.Error) as err:
+        st.warning(f"Backup needs attention. {err}")
 
 
 
@@ -1674,20 +1707,26 @@ def main(user: dict):
     st.sidebar.caption(db.setting("school_name", "Nobles International School"))
     st.sidebar.caption(f"Built by {DEVELOPER}")
     auth.sidebar_controls(user)
+    if user["role"] == "Administrator" and startup_cloud_warning:
+        st.sidebar.warning("Cloud Sync is unavailable. Laptop reports remain available. " + startup_cloud_warning)
+    if user["role"] == "Administrator" and cloud_store.mode() != "online":
+        with st.sidebar:
+            local_backup_watch()
     if user["role"] == "Administrator" and cloud_store.mode() == "local":
         with st.sidebar:
             local_cloud_watch()
         if notice := st.session_state.pop("cloud_sync_notice", None):
             st.success(notice)
-    if user["role"] == "Administrator":
+    if user["role"] == "Administrator" and cloud_store.mode() == "online":
+        pages = ["Score Entry", "Affective & Psychomotor", "Staff Accounts", "Cloud Sync", "School Administration"]
+    elif user["role"] == "Administrator":
         pages = [
             "Dashboard", "Classes & Students", "Subjects", "Score Entry", "Affective & Psychomotor",
-            "Score Transfers", "Report Sheets", "Academic History & CGPA", "Staff Accounts", "Cloud Sync", "Settings & Backup",
+            "Score Transfers", "Report Sheets", "Academic History & CGPA", "Staff Accounts", "Cloud Sync",
+            "School Administration", "Clear Test Scores", "Settings & Backup",
         ]
     else:
-        # Teachers can enter academic marks and observed skills.
-        # Report printing, CGPA, staff administration, and backup stay administrator-only.
-        pages = ["Classes & Students", "Subjects", "Score Entry", "Affective & Psychomotor"]
+        pages = ["Score Entry", "Affective & Psychomotor"]
     if st.session_state.get("main_navigation") not in pages:
         st.session_state["main_navigation"] = pages[0]
     page = st.sidebar.radio("School office", pages, key="main_navigation")
@@ -1724,6 +1763,10 @@ def main(user: dict):
             staff_accounts_page(user)
         else:
             st.error("Staff account management is available to the administrator only.")
+    elif page == "School Administration" and user["role"] == "Administrator":
+        production_ui.school_administration(user)
+    elif page == "Clear Test Scores" and user["role"] == "Administrator":
+        production_ui.cleanup_page(user, academic_session_options(), TERMS, REPORT_TYPES)
     elif page == "Settings & Backup":
         if user["role"] == "Administrator":
             settings_page(user)

@@ -1,5 +1,7 @@
 # Connect Nobles Academic Suite to Supabase
 
+For this version, follow the updated setup order in [Administrator operations](PRODUCTION_OPERATIONS.md). Run the production upgrade after the original setup, and configure the school ID and teacher access before deploying.
+
 The laptop remains the permanent school record. Supabase holds the published roster, online staff accounts and pending teacher submissions. When the administrator app is open and connected, it checks for submissions every 30 seconds. After a successful laptop import, the submission's cloud payload is cleared. The roster and staff accounts remain in the cloud so teachers can sign in and choose students. Back up the laptop database regularly.
 
 ## Set up the dedicated project

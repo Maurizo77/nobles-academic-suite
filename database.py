@@ -3,14 +3,50 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
+import os
+from contextlib import contextmanager
 from pathlib import Path
 
-from assessment_rules import validate_scores
+from assessment_rules import complete_total, moderate_class_scores, validate_scores
 
 
 BASE_DIR = Path(__file__).resolve().parent
-DATA_DIR = BASE_DIR / "data"
+_configured_data_dir = os.environ.get("NOBLES_DATA_DIR", "").strip()
+if _configured_data_dir and not Path(_configured_data_dir).is_absolute():
+    raise ValueError("NOBLES_DATA_DIR must be an absolute folder path.")
+DATA_DIR = Path(_configured_data_dir) if _configured_data_dir else BASE_DIR / "data"
 DB_PATH = DATA_DIR / "nobles_academic.sqlite3"
+_connection_gate = threading.Condition()
+_open_connections = 0
+_maintenance = False
+
+
+def _release_connection():
+    global _open_connections
+    with _connection_gate:
+        _open_connections -= 1
+        _connection_gate.notify_all()
+
+
+@contextmanager
+def exclusive_database_access():
+    """Wait for this process's connections before restoring a database."""
+    global _maintenance
+    with _connection_gate:
+        if _maintenance:
+            raise sqlite3.OperationalError("Database maintenance is already running.")
+        _maintenance = True
+        if not _connection_gate.wait_for(lambda: _open_connections == 0, timeout=30):
+            _maintenance = False
+            _connection_gate.notify_all()
+            raise sqlite3.OperationalError("Database connections did not close. Try again when the app is idle.")
+    try:
+        yield
+    finally:
+        with _connection_gate:
+            _maintenance = False
+            _connection_gate.notify_all()
 
 JUNIOR_SUBJECTS = [
     "Agricultural Science",
@@ -91,15 +127,56 @@ class SchoolConnection(sqlite3.Connection):
         finally:
             self.close()
 
+    def close(self):
+        try:
+            super().close()
+        finally:
+            if getattr(self, "_gate_owned", False):
+                self._gate_owned = False
+                _release_connection()
+
 
 def connect() -> sqlite3.Connection:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=30, factory=SchoolConnection)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA busy_timeout = 30000")
-    conn.execute("PRAGMA synchronous = FULL")
-    return conn
+    with _connection_gate:
+        if not _connection_gate.wait_for(lambda: not _maintenance, timeout=30):
+            raise sqlite3.OperationalError("Database maintenance is running. Try again shortly.")
+        global _open_connections
+        _open_connections += 1
+    conn = None
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=30, factory=SchoolConnection)
+        conn._gate_owned = True
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 30000")
+        conn.execute("PRAGMA synchronous = FULL")
+        return conn
+    except Exception:
+        if conn is not None:
+            conn.close()
+        else:
+            _release_connection()
+        raise
+
+
+def recalculate_adjustments(conn, class_id, session, term, report_type, subject_id):
+    """Persist whole adjusted totals for the complete scores in this class and subject."""
+    rows = conn.execute(
+        "SELECT r.id report_id,r.student_id,r.class_level_snapshot,sc.first_score,sc.second_score,sc.exam_score "
+        "FROM reports r JOIN scores sc ON sc.report_id=r.id WHERE r.class_id_snapshot=? "
+        "AND r.session=? AND r.term=? AND r.report_type=? AND sc.subject_id=?",
+        (class_id, session, term, report_type, subject_id),
+    ).fetchall()
+    if not rows:
+        return
+    level = rows[0]["class_level_snapshot"] or conn.execute("SELECT level FROM classes WHERE id=?", (class_id,)).fetchone()[0]
+    totals = moderate_class_scores({r["student_id"]: complete_total(dict(r), report_type) for r in rows}, level)
+    conn.execute("DELETE FROM adjusted_scores WHERE subject_id=? AND report_id IN "
+                 "(SELECT id FROM reports WHERE class_id_snapshot=? AND session=? AND term=? AND report_type=?)",
+                 (subject_id, class_id, session, term, report_type))
+    conn.executemany("INSERT INTO adjusted_scores(report_id,subject_id,total) VALUES (?,?,?)",
+                     [(r["report_id"], subject_id, totals[r["student_id"]]) for r in rows if r["student_id"] in totals])
 
 
 def init_db() -> None:
@@ -183,6 +260,13 @@ def init_db() -> None:
                 rating INTEGER,
                 PRIMARY KEY(report_id, domain, trait)
             );
+            CREATE TABLE IF NOT EXISTS adjusted_scores (
+                report_id INTEGER NOT NULL,
+                subject_id INTEGER NOT NULL,
+                total INTEGER NOT NULL CHECK(total BETWEEN 0 AND 100),
+                PRIMARY KEY(report_id, subject_id),
+                FOREIGN KEY(report_id, subject_id) REFERENCES scores(report_id, subject_id) ON DELETE CASCADE
+            );
             CREATE TABLE IF NOT EXISTS grades (
                 id INTEGER PRIMARY KEY,
                 minimum REAL NOT NULL,
@@ -190,6 +274,13 @@ def init_db() -> None:
                 letter TEXT NOT NULL,
                 remark TEXT NOT NULL,
                 points REAL NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS audit_events (
+                id INTEGER PRIMARY KEY,
+                occurred_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                actor TEXT NOT NULL,
+                action TEXT NOT NULL,
+                details TEXT NOT NULL DEFAULT '{}'
             );
             CREATE INDEX IF NOT EXISTS idx_students_class_name ON students(class_id, name);
             CREATE INDEX IF NOT EXISTS idx_reports_context ON reports(session, term, report_type);
@@ -220,6 +311,15 @@ def init_db() -> None:
             "class_teacher_snapshot=COALESCE(NULLIF(class_teacher_snapshot,''),(SELECT cl.class_teacher FROM students st JOIN classes cl ON cl.id=st.class_id WHERE st.id=reports.student_id)) "
             "WHERE class_id_snapshot IS NULL OR class_level_snapshot='' OR class_name_snapshot=''"
         )
+        version = conn.execute("SELECT value FROM settings WHERE key='_adjusted_scores_version'").fetchone()
+        if not version or version[0] != "1":
+            groups = conn.execute(
+                "SELECT DISTINCT r.class_id_snapshot,r.session,r.term,r.report_type,sc.subject_id "
+                "FROM scores sc JOIN reports r ON r.id=sc.report_id WHERE r.class_id_snapshot IS NOT NULL"
+            ).fetchall()
+            for group in groups:
+                recalculate_adjustments(conn, *tuple(group))
+            conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES ('_adjusted_scores_version','1')")
         for key, value in DEFAULT_SETTINGS.items():
             conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES (?,?)", (key, value))
         if conn.execute("SELECT COUNT(*) FROM grades").fetchone()[0] == 0:
@@ -263,6 +363,12 @@ def run(sql: str, params: tuple = ()) -> int:
     with connect() as conn:
         cur = conn.execute(sql, params)
         return cur.lastrowid or cur.rowcount
+
+
+def audit(conn, actor, action, details=None):
+    import json
+    conn.execute("INSERT INTO audit_events(actor,action,details) VALUES (?,?,?)",
+                 (str(actor), action, json.dumps(details or {}, sort_keys=True)))
 
 
 def setting(key: str, default: str = "") -> str:
@@ -403,16 +509,21 @@ def get_or_create_report(student_id: int, session: str, term: str, report_type: 
 
 
 def upsert_score(report_id: int, subject_id: int, first, second, exam) -> None:
-    values = [first, second, exam]
-    if all(value is None for value in values):
-        run("DELETE FROM scores WHERE report_id=? AND subject_id=?", (report_id, subject_id))
-        return
-    run(
-        "INSERT INTO scores(report_id,subject_id,first_score,second_score,exam_score) VALUES (?,?,?,?,?) "
-        "ON CONFLICT(report_id,subject_id) DO UPDATE SET first_score=excluded.first_score, "
-        "second_score=excluded.second_score, exam_score=excluded.exam_score",
-        (report_id, subject_id, first, second, exam),
-    )
+    with connect() as conn:
+        report = conn.execute("SELECT class_id_snapshot,session,term,report_type FROM reports WHERE id=?", (report_id,)).fetchone()
+        if not report:
+            raise ValueError("Report not found.")
+        validate_scores(report["report_type"], first, second, exam)
+        if all(value is None for value in (first, second, exam)):
+            conn.execute("DELETE FROM scores WHERE report_id=? AND subject_id=?", (report_id, subject_id))
+        else:
+            conn.execute(
+                "INSERT INTO scores(report_id,subject_id,first_score,second_score,exam_score) VALUES (?,?,?,?,?) "
+                "ON CONFLICT(report_id,subject_id) DO UPDATE SET first_score=excluded.first_score, "
+                "second_score=excluded.second_score, exam_score=excluded.exam_score",
+                (report_id, subject_id, first, second, exam),
+            )
+        recalculate_adjustments(conn, report["class_id_snapshot"], report["session"], report["term"], report["report_type"], subject_id)
 
 
 def save_rating_batch(class_id: int, session: str, term: str, report_type: str,
@@ -528,3 +639,4 @@ def save_score_batch(class_id: int, subject_id: int, session: str, term: str,
                     "second_score=excluded.second_score, exam_score=excluded.exam_score",
                     (report["id"], subject_id, first, second, exam),
                 )
+        recalculate_adjustments(conn, class_id, session, term, report_type, subject_id)

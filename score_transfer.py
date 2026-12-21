@@ -186,6 +186,7 @@ def import_class(payload, *, apply=False, replace=False):
         if counts["conflicts"] and not replace:
             raise ValueError("Existing marks or ratings differ. Review the conflicts and explicitly allow replacement.")
         session, term, report_type = context
+        changed_subjects = set()
         for student_id, rid, scores, ratings in plans:
             if not rid:
                 cur = conn.execute(
@@ -204,6 +205,7 @@ def import_class(payload, *, apply=False, replace=False):
                     (cls["id"], cls["level"], cls["class_name"], cls["arm"], cls["class_teacher"], rid),
                 )
             for subject_id, values in scores:
+                changed_subjects.add(subject_id)
                 conn.execute(
                     "INSERT INTO scores(report_id,subject_id,first_score,second_score,exam_score) VALUES (?,?,?,?,?) "
                     "ON CONFLICT(report_id,subject_id) DO UPDATE SET first_score=excluded.first_score,"
@@ -214,4 +216,7 @@ def import_class(payload, *, apply=False, replace=False):
                     "INSERT INTO ratings(report_id,domain,trait,rating) VALUES (?,?,?,?) "
                     "ON CONFLICT(report_id,domain,trait) DO UPDATE SET rating=excluded.rating", (rid, domain, trait, value),
                 )
+        for subject_id in changed_subjects:
+            db.recalculate_adjustments(conn, cls["id"], session, term, report_type, subject_id)
+        db.audit(conn, "file import", "scores_imported_from_file", {"class_id": cls["id"], "session": session, "term": term})
         return counts

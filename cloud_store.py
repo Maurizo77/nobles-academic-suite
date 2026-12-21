@@ -1,11 +1,12 @@
 """Server-side access to the dedicated Nobles Supabase project."""
 
 import json
+import hashlib
 import re
+from contextvars import ContextVar
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
-from uuid import uuid4
 
 
 class CloudError(ValueError):
@@ -16,14 +17,11 @@ class CloudConflict(CloudError):
     pass
 
 
-_mode = ""
-_url = ""
-_key = ""
+_connection = ContextVar("nobles_cloud_connection", default=("", "", "", ""))
 
 
 def configure(config):
-    global _mode, _url, _key
-    _mode, _url, _key = "", "", ""
+    _connection.set(("", "", "", ""))
     if not config or not config.get("mode"):
         return
     mode = str(config.get("mode", "")).strip()
@@ -31,19 +29,28 @@ def configure(config):
     key = str(config.get("secret_key", "")).strip()
     if mode not in {"local", "online"} or not re.fullmatch(r"https://[a-z0-9-]+\.supabase\.co", url) or not key.startswith("sb_secret_"):
         raise CloudError("The Nobles sync configuration needs a valid Supabase project URL, secret key and mode.")
-    _mode, _url, _key = mode, url, key
+    _connection.set((mode, url, key, str(config.get("school_id", "")).strip()))
 
 
 def mode():
-    return _mode
+    return _connection.get()[0]
+
+
+def project_url():
+    return _connection.get()[1]
+
+
+def school_pin():
+    return _connection.get()[3]
 
 
 def _request(path, body=None):
-    if not _mode:
+    current_mode, url, key, _ = _connection.get()
+    if not current_mode:
         raise CloudError("Nobles cloud sync is not configured.")
     data = json.dumps(body, allow_nan=False).encode("utf-8") if body is not None else None
-    headers = {"apikey": _key, "Accept": "application/json", "Content-Type": "application/json"}
-    req = Request(_url + "/rest/v1/" + path, data=data, headers=headers, method="POST" if data is not None else "GET")
+    headers = {"apikey": key, "Accept": "application/json", "Content-Type": "application/json"}
+    req = Request(url + "/rest/v1/" + path, data=data, headers=headers, method="POST" if data is not None else "GET")
     try:
         with urlopen(req, timeout=20) as response:
             return json.loads(response.read().decode("utf-8"))
@@ -57,6 +64,12 @@ def get_document(key):
     query = urlencode({"select": "key,payload,revision", "key": "eq." + key})
     rows = _request("nobles_sync_documents?" + query)
     return rows[0] if rows else None
+
+
+def get_revision(key):
+    query = urlencode({"select": "revision", "key": "eq." + key})
+    rows = _request("nobles_sync_documents?" + query)
+    return rows[0]["revision"] if rows else 0
 
 
 def list_documents(prefix, kind=None):
@@ -80,10 +93,25 @@ def put_document(key, payload, expected):
     return int(revision)
 
 
+def protocol_version():
+    return int(_request("rpc/nobles_sync_protocol", {}))
+
+
+def login_guard(username, *, success=False):
+    account_hash = hashlib.sha256(username.strip().casefold().encode("utf-8")).hexdigest()
+    return int(_request("rpc/nobles_login_guard", {"p_account_hash": account_hash, "p_success": success}))
+
+
+def expire_drafts():
+    return int(_request("rpc/nobles_expire_drafts", {}))
+
+
 def test_connection():
     """Verify a private write, read and revision update without student data."""
-    key = "connection-test:" + uuid4().hex
-    revision = put_document(key, {"kind": "connection_test", "state": "written"}, 0)
+    key = "connection-test"
+    existing = get_document(key)
+    revision = put_document(key, {"kind": "connection_test", "state": "written"},
+                            existing["revision"] if existing else 0)
     document = get_document(key)
     if not document or document["revision"] != revision or document["payload"].get("state") != "written":
         raise CloudError("Supabase did not return the test record as expected.")
