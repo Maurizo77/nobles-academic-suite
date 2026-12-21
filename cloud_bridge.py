@@ -97,6 +97,7 @@ def prepare_online():
     staff = store.get_document("staff")
     if staff and str(staff["revision"]) != db.setting("_cloud_staff_revision"):
         cache_staff_document(staff)
+    return catalog["payload"] if catalog else None
 
 
 def cache_staff_document(document):
@@ -214,14 +215,17 @@ def score_document(class_id, subject_id, session, term, report_type, values):
     subject = db.one("SELECT name,level FROM subjects WHERE id=?", (subject_id,))
     if not subject or subject["level"] != identity["level"]:
         raise ValueError("The subject does not match the class level.")
+    roster = {s["id"]: s for s in db.rows(
+        "SELECT id,admission_no,name FROM students WHERE class_id=? AND active=1", (class_id,))}
     rows = []
     for sid, first, second, exam in values:
         validate_scores(report_type, first, second, exam)
-        student = db.one("SELECT admission_no,name FROM students WHERE id=? AND class_id=? AND active=1", (sid, class_id))
+        student = roster.get(sid)
         if not student:
             raise ValueError("A student moved or was archived. Reload the class.")
         if any(v is not None for v in (first, second, exam)):
-            rows.append({**dict(student), "first": first, "second": second, "exam": exam})
+            rows.append({"admission_no": student["admission_no"], "name": student["name"],
+                         "first": first, "second": second, "exam": exam})
     return {"kind": "scores", "class": identity, "subject": subject["name"], "session": session,
             "term": term, "report_type": report_type, "rows": rows}
 
@@ -231,38 +235,45 @@ def score_key(class_id, subject_id, session, term, report_type):
     return item_key("score", selection(class_id), session, term, report_type, subject["name"])
 
 
-def load_online_scores(class_id, subject_id, session, term, report_type):
-    key = score_key(class_id, subject_id, session, term, report_type)
-    doc = store.get_document(key)
+def score_values(class_id, report_type, payload):
     values = {}
-    if doc and doc["payload"].get("kind") == "scores":
+    if payload and payload.get("kind") == "scores":
         roster = {(_norm(s["admission_no"]), _norm(s["name"])): s["id"] for s in db.rows(
             "SELECT id,admission_no,name FROM students WHERE class_id=?", (class_id,))}
-        for row in doc["payload"]["rows"]:
+        for row in payload["rows"]:
             sid = roster.get((_norm(row["admission_no"]), _norm(row["name"])))
             if sid is None:
                 raise ValueError("A cloud student does not match the online roster.")
             validate_scores(report_type, row.get("first"), row.get("second"), row.get("exam"))
             values[sid] = {"first_score": row.get("first"), "second_score": row.get("second"), "exam_score": row.get("exam")}
-    return (doc["revision"] if doc else 0), values
+    return values
 
 
-def save_online_scores(class_id, subject_id, session, term, report_type, values, expected):
-    payload = score_document(class_id, subject_id, session, term, report_type, values)
-    catalog = store.get_document("catalog")
-    if not catalog:
-        raise ValueError("Publish the school roster from Cloud Sync before entering online scores.")
-    data = catalog["payload"]
+def load_online_scores(class_id, subject_id, session, term, report_type):
+    doc = store.get_document(score_key(class_id, subject_id, session, term, report_type))
+    return (doc["revision"] if doc else 0), score_values(class_id, report_type, doc["payload"] if doc else None)
+
+
+def validate_online_payload(payload, data=None):
+    if data is None:
+        catalog = store.get_document("catalog")
+        if not catalog:
+            raise ValueError("Publish the school roster from Cloud Sync before entering online scores.")
+        data = catalog["payload"]
     cls = payload["class"]
     matches = [c for c in data["classes"] if _norm(c["level"]) == _norm(cls["level"])
                and _norm(c["name"]) == _norm(cls["name"]) and _norm(c["arm"]) == _norm(cls["arm"])]
-    if len(matches) != 1 or not any(_norm(s["level"]) == _norm(cls["level"]) and _norm(s["name"]) == _norm(payload["subject"]) for s in data["subjects"]):
+    if len(matches) != 1 or (payload["kind"] == "scores" and not any(_norm(s["level"]) == _norm(cls["level"]) and _norm(s["name"]) == _norm(payload["subject"]) for s in data["subjects"])):
         raise ValueError("Publish the class and subject in Cloud Sync before entering online scores.")
     roster = {(_norm(s["admission_no"]), _norm(s["name"])) for s in matches[0]["students"]}
     if any((_norm(r["admission_no"]), _norm(r["name"])) not in roster for r in payload["rows"]):
         raise ValueError("Publish the updated class roster in Cloud Sync before entering scores.")
-    key = score_key(class_id, subject_id, session, term, report_type)
-    return store.put_document(key, payload, expected)
+    return payload
+
+
+def save_online_scores(class_id, subject_id, session, term, report_type, values, expected):
+    payload = validate_online_payload(score_document(class_id, subject_id, session, term, report_type, values))
+    return store.put_document(score_key(class_id, subject_id, session, term, report_type), payload, expected)
 
 
 def rating_key(class_id, session, term, report_type, domain, trait):
@@ -310,22 +321,25 @@ def apply_ratings(key, revision, payload, *, replace=False, cache=False):
     return True
 
 
-def load_online_ratings(class_id, session, term, report_type, domain, trait):
-    key = rating_key(class_id, session, term, report_type, domain, trait)
-    doc = store.get_document(key)
+def rating_values(class_id, payload):
     values = {}
-    if doc and doc["payload"].get("kind") == "ratings":
+    if payload and payload.get("kind") == "ratings":
         roster = {(_norm(s["admission_no"]), _norm(s["name"])): s["id"] for s in db.rows(
             "SELECT id,admission_no,name FROM students WHERE class_id=?", (class_id,))}
-        for row in doc["payload"]["rows"]:
+        for row in payload["rows"]:
             sid = roster.get((_norm(row["admission_no"]), _norm(row["name"])))
             if sid is None:
                 raise ValueError("A cloud rating student does not match the online roster.")
             values[sid] = row["rating"]
-    return (doc["revision"] if doc else 0), values
+    return values
 
 
-def save_online_ratings(class_id, session, term, report_type, domain, trait, students, values, expected):
+def load_online_ratings(class_id, session, term, report_type, domain, trait):
+    doc = store.get_document(rating_key(class_id, session, term, report_type, domain, trait))
+    return (doc["revision"] if doc else 0), rating_values(class_id, doc["payload"] if doc else None)
+
+
+def rating_document(class_id, session, term, report_type, domain, trait, students, values):
     if trait not in DOMAIN_TRAITS.get(domain, []):
         raise ValueError("Invalid rating trait.")
     rows = []
@@ -335,16 +349,128 @@ def save_online_ratings(class_id, session, term, report_type, domain, trait, stu
             raise ValueError("Ratings must be whole numbers from 1 to 5.")
         if value is not None:
             rows.append({"admission_no": student["admission_no"], "name": student["name"], "rating": value})
-    catalog = store.get_document("catalog")
-    cls = selection(class_id)
-    matches = [c for c in catalog["payload"]["classes"] if _norm(c["level"]) == _norm(cls["level"])
-               and _norm(c["name"]) == _norm(cls["name"]) and _norm(c["arm"]) == _norm(cls["arm"])] if catalog else []
-    roster = {(_norm(s["admission_no"]), _norm(s["name"])) for s in matches[0]["students"]} if len(matches) == 1 else set()
-    if not matches or any((_norm(r["admission_no"]), _norm(r["name"])) not in roster for r in rows):
-        raise ValueError("Publish the updated class roster in Cloud Sync before entering ratings.")
-    payload = {"kind": "ratings", "class": cls, "session": session, "term": term, "report_type": report_type,
-               "domain": domain, "trait": trait, "rows": rows}
+    return {"kind": "ratings", "class": selection(class_id), "session": session, "term": term, "report_type": report_type,
+            "domain": domain, "trait": trait, "rows": rows}
+
+
+def save_online_ratings(class_id, session, term, report_type, domain, trait, students, values, expected):
+    payload = validate_online_payload(rating_document(class_id, session, term, report_type, domain, trait, students, values))
     return store.put_document(rating_key(class_id, session, term, report_type, domain, trait), payload, expected)
+
+
+def draft_scope(class_id, session, term, report_type):
+    return item_key("draft", selection(class_id), session, term, report_type) + ":"
+
+
+def entry_keys(payload):
+    cls, session, term, report_type = (payload[k] for k in ("class", "session", "term", "report_type"))
+    scope = item_key("draft", cls, session, term, report_type) + ":"
+    if payload["kind"] == "scores":
+        key = item_key("score", cls, session, term, report_type, payload["subject"])
+    elif payload["kind"] == "ratings" and payload["trait"] in DOMAIN_TRAITS.get(payload["domain"], []):
+        key = item_key("rating", cls, session, term, report_type, payload["domain"], payload["trait"])
+    else:
+        raise ValueError("Invalid entry type.")
+    return scope, key, scope + key
+
+
+def load_entry_draft(scope, key):
+    """Load the draft and the submitted version without sending anything to the laptop."""
+    draft = store.get_document(scope + key)
+    submitted = store.get_document(key)
+    draft_revision = draft["revision"] if draft else 0
+    submitted_revision = submitted["revision"] if submitted else 0
+    draft_data = draft["payload"] if draft and draft["payload"].get("kind") == "entry_draft" else None
+    submission_data = submitted["payload"] if submitted else {}
+    already_sent = bool(draft_data and submission_data.get("draft_revision") == draft_revision)
+    if draft_data and not already_sent:
+        return {"payload": draft_data["data"], "draft_revision": draft_revision,
+                "base_revision": draft_data["base_revision"], "owner_id": draft_data["owner_id"], "submitted": False}
+    payload = submission_data if submission_data.get("kind") in {"scores", "ratings"} else None
+    return {"payload": payload, "draft_revision": draft_revision, "base_revision": submitted_revision,
+            "owner_id": draft_data.get("owner_id") if draft_data else None,
+            "submitted": already_sent or bool(payload) or submission_data.get("kind") == "ack"}
+
+
+def save_entry_draft(payload, expected, base_revision, owner_id, administrator=False, catalog=None):
+    """Save an editable draft independently of the submission watched by the laptop."""
+    scope, key, draft_key = entry_keys(payload)
+    current = store.get_document(draft_key)
+    if (current["revision"] if current else 0) != expected:
+        # The laptop may have cleared this exact draft while the teacher was editing.
+        submitted = store.get_document(key) if current and current["payload"].get("kind") == "draft_ack" else None
+        if (not submitted or current["revision"] != expected + 1
+                or submitted["payload"].get("draft_revision") != expected):
+            raise store.CloudConflict("This draft changed elsewhere. Reload the saved entry before editing.")
+        expected, base_revision = current["revision"], submitted["revision"]
+    if current and current["payload"].get("kind") == "entry_draft":
+        owner = current["payload"]["owner_id"]
+        if owner != owner_id and not administrator:
+            raise ValueError("Another staff member owns this draft. Ask the administrator for help.")
+    else:
+        owner = owner_id
+    validate_online_payload(payload, catalog)
+    draft = {"kind": "entry_draft", "submission_key": key, "base_revision": base_revision,
+             "owner_id": owner, "data": payload}
+    return store.put_document(draft_key, draft, expected), base_revision
+
+
+def submit_entry_draft(document):
+    """Queue a saved draft for laptop import, preserving concurrent changes."""
+    draft_key, revision = document["key"], document["revision"]
+    current = store.get_document(draft_key)
+    if not current or current["revision"] != revision or current["payload"].get("kind") != "entry_draft":
+        raise store.CloudConflict("This draft changed. Reload it before sending.")
+    draft = current["payload"]
+    payload = draft["data"]
+    _, key, expected_draft_key = entry_keys(payload)
+    if draft_key != expected_draft_key or draft["submission_key"] != key:
+        raise ValueError("The draft identity does not match its class entry.")
+    if not payload["rows"]:
+        raise ValueError("Enter at least one score or rating before sending.")
+    validate_online_payload(payload)
+    submitted = store.get_document(key)
+    existing = submitted["payload"] if submitted else {}
+    actual = submitted["revision"] if submitted else 0
+    if existing.get("draft_revision") == revision:
+        return False
+    expected = draft["base_revision"]
+    # A laptop receipt may have advanced the submission without changing its scores.
+    if existing.get("kind") == "ack" and existing.get("received_revision") == expected:
+        expected = actual
+    if actual != expected:
+        raise store.CloudConflict("A newer submission exists. Reload and review the entry before sending.")
+    store.put_document(key, {**payload, "draft_key": draft_key, "draft_revision": revision}, expected)
+    return True
+
+
+def submit_class_drafts(class_id, session, term, report_type, owner_id, administrator=False):
+    sent, errors = 0, []
+    for doc in store.list_documents(draft_scope(class_id, session, term, report_type), "entry_draft"):
+        if not administrator and doc["payload"]["owner_id"] != owner_id:
+            continue
+        try:
+            sent += int(submit_entry_draft(doc))
+        except ValueError as err:
+            errors.append(str(err))
+    return sent, errors
+
+
+def acknowledge_submission(document):
+    """Clear only the draft that was actually imported, then acknowledge the submission."""
+    payload = document["payload"]
+    draft_key, draft_revision = payload.get("draft_key"), payload.get("draft_revision")
+    if draft_key and draft_revision:
+        draft = store.get_document(draft_key)
+        if draft and draft["revision"] == draft_revision and draft["payload"].get("kind") == "entry_draft":
+            try:
+                store.put_document(draft_key, {"kind": "draft_ack"}, draft_revision)
+            except store.CloudConflict:
+                pass  # A newer draft must be kept.
+    ack = {"kind": "ack", "received_revision": document["revision"]}
+    if draft_revision:
+        ack["draft_revision"] = draft_revision
+    store.put_document(document["key"], ack, document["revision"])
 
 
 def _local_class(identity):
@@ -429,7 +555,7 @@ def sync_downloads():
         for doc in store.list_documents(prefix, kind):
             try:
                 changed = apply(doc["key"], doc["revision"], doc["payload"])
-                store.put_document(doc["key"], {"kind": "ack", "received_revision": doc["revision"]}, doc["revision"])
+                acknowledge_submission(doc)
                 imported += int(changed)
             except (ValueError, store.CloudError) as err:
                 errors.append({"key": doc["key"], "message": str(err)})

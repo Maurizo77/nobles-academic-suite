@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import sqlite3
+from contextlib import nullcontext
 from datetime import date
 from pathlib import Path
 
@@ -37,6 +38,7 @@ try:
     sync_config = dict(st.secrets.get("nobles_sync", {}))
 except Exception:
     sync_config = {}
+online_catalog = None
 if os.getenv("NOBLES_SYNC_MODE"):
     sync_config = {"mode": os.getenv("NOBLES_SYNC_MODE"), "url": os.getenv("NOBLES_SYNC_URL", ""),
                    "secret_key": os.getenv("NOBLES_SYNC_SECRET_KEY", "")}
@@ -48,7 +50,7 @@ try:
         if laptop_config:
             cloud_store.configure(laptop_config)
     if cloud_store.mode() == "online":
-        cloud_bridge.prepare_online()
+        online_catalog = cloud_bridge.prepare_online()
 except (sqlite3.Error, OSError, ValueError) as err:
     logging.exception("The Nobles Academic database could not be opened during startup.")
     st.title(APP_TITLE)
@@ -604,6 +606,100 @@ def subjects_page():
             st.write(", ".join(item["name"] for item in subjects if item["active"]))
 
 
+def open_online_entry(scope, key, decode):
+    state_key = f"online_entry_{current_user['id']}_" + scope + key
+    if st.button("Reload saved entry", key="reload_" + state_key,
+                 help="Reload the online draft. Any edits that failed to save will be discarded."):
+        st.session_state.pop(state_key, None)
+        st.session_state["epoch_" + state_key] = st.session_state.get("epoch_" + state_key, 0) + 1
+        st.rerun()
+    if state_key not in st.session_state:
+        try:
+            entry = cloud_bridge.load_entry_draft(scope, key)
+            values = decode(entry["payload"])
+            st.session_state[state_key] = {**entry, "initial_values": values, "saved_values": values,
+                                           "scope": scope, "state_key": state_key, "grid_seen": False}
+        except ValueError as err:
+            st.error(f"Could not load the saved entry. {err}")
+            return None
+    state = st.session_state[state_key]
+    if state["owner_id"] not in (None, current_user["id"]) and current_user["role"] != "Administrator":
+        st.info("This draft belongs to another staff member. Ask the administrator for help.")
+        return None
+    epoch = st.session_state.get("epoch_" + state_key, 0)
+    grid_key = f"grid_{state_key}_{epoch}"
+    if state["grid_seen"] and grid_key not in st.session_state:
+        # Restore any failed save when returning to this page in the same session.
+        state["initial_values"] = state.get("pending_values", state["saved_values"])
+    state["grid_seen"] = True
+    state["grid_key"] = grid_key
+    return state
+
+
+def autosave_online_entry(state, values, build_payload):
+    state.pop("invalid", None)
+    if values == state["saved_values"]:
+        state.pop("pending_values", None)
+        state.pop("failed_values", None)
+        state.pop("save_error", None)
+    else:
+        state["pending_values"] = values
+        retry = False
+        if values == state.get("failed_values"):
+            st.error(f"This edit has not been saved. {state.get('save_error', '')}")
+            retry = st.button("Retry saving this edit", key="retry_" + state["grid_key"])
+        if values != state.get("failed_values") or retry:
+            try:
+                payload = build_payload()
+                revision, base = cloud_bridge.save_entry_draft(payload, state["draft_revision"], state["base_revision"],
+                                                               current_user["id"], current_user["role"] == "Administrator", online_catalog)
+                state.update(draft_revision=revision, base_revision=base, saved_values=values,
+                             owner_id=state["owner_id"] or current_user["id"], submitted=False)
+                for field in ("pending_values", "failed_values", "save_error"):
+                    state.pop(field, None)
+            except (ValueError, sqlite3.Error) as err:
+                state["failed_values"] = values
+                state["save_error"] = str(err)
+                st.error(f"This edit has not been saved. {err}")
+    if "pending_values" not in state:
+        if state["submitted"]:
+            st.caption("This entry has been sent or received. New edits save as a draft.")
+        elif state["draft_revision"]:
+            st.caption("Draft saved online. Finish the cell with Enter or Tab to save each change.")
+        else:
+            st.caption("Finish each cell with Enter or Tab to save it online automatically.")
+
+
+def send_class_entries(class_id, session, term, report_type):
+    scope = cloud_bridge.draft_scope(class_id, session, term, report_type)
+    notice_key = "send_notice_" + scope
+    if notice := st.session_state.pop(notice_key, None):
+        st.info(notice)
+    user_prefix = f"online_entry_{current_user['id']}_"
+    pending = any(isinstance(value, dict) and value.get("scope") == scope and ("pending_values" in value or value.get("invalid"))
+                  for key, value in st.session_state.items() if key.startswith(user_prefix))
+    st.divider()
+    st.caption("Send the saved scores and ratings for this class and period when you are ready for the laptop to receive them.")
+    if pending:
+        st.warning("Some edits have not saved. Return to those entries and retry or reload them before sending.")
+    label = "Send saved class entries to laptop" if current_user["role"] == "Administrator" else "Send my saved class entries to laptop"
+    if st.button(label, type="primary", disabled=pending, key="send_" + scope):
+        try:
+            sent, errors = cloud_bridge.submit_class_drafts(class_id, session, term, report_type, current_user["id"],
+                                                           current_user["role"] == "Administrator")
+            message = f"{sent} entry or entries queued for the laptop." if sent else "No new saved entries to send."
+            if errors:
+                message += " Some entries need review. " + " ".join(dict.fromkeys(errors))
+            st.session_state[notice_key] = message
+            for key, value in list(st.session_state.items()):
+                if key.startswith(user_prefix) and isinstance(value, dict) and value.get("scope") == scope:
+                    st.session_state.pop(key, None)
+                    st.session_state["epoch_" + key] = st.session_state.get("epoch_" + key, 0) + 1
+            st.rerun()
+        except ValueError as err:
+            st.error(f"Could not send the saved entries. {err}")
+
+
 def score_entry_page():
     st.title("Score Entry")
     session, term, report_type = render_context("score")
@@ -625,18 +721,14 @@ def score_entry_page():
                               format_func=lambda sid: next(item["name"] for item in subjects if item["id"] == sid),
                               key="scores_subject")
     subject = next(item for item in subjects if item["id"] == subject_id)
-    cloud_revision_key = None
-    if cloud_store.mode() == "online":
-        cloud_revision_key = "cloud_revision_" + cloud_bridge.score_key(class_id, subject_id, session, term, report_type)
-        reload_cloud = st.button("Reload latest online scores", key=f"reload_{cloud_revision_key}")
-        if reload_cloud or cloud_revision_key not in st.session_state:
-            try:
-                revision, cloud_values = cloud_bridge.load_online_scores(class_id, subject_id, session, term, report_type)
-                st.session_state[cloud_revision_key] = revision
-                st.session_state["values_" + cloud_revision_key] = cloud_values
-            except ValueError as err:
-                st.error(str(err))
-                return
+    online = cloud_store.mode() == "online"
+    entry = None
+    if online:
+        scope = cloud_bridge.draft_scope(class_id, session, term, report_type)
+        key = cloud_bridge.score_key(class_id, subject_id, session, term, report_type)
+        entry = open_online_entry(scope, key, lambda payload: cloud_bridge.score_values(class_id, report_type, payload))
+        if entry is None:
+            return
     first_label, first_max, second_label, second_max = ("Test 1", 50, "Test 2", 50) if report_type == "Mid-term Report" else ("CAT", 30, "Exams", 70)
     st.caption(f"{class_label(cls)} · {subject['name']} · {session} · {term} · {report_type}")
     benchmark = 70 if cls["level"] == "Junior" else 60
@@ -649,8 +741,8 @@ def score_entry_page():
         (class_id, subject_id, session, term, report_type),
     ):
         score_by_student[int(row["student_id"])] = dict(row)
-    if cloud_revision_key:
-        score_by_student = st.session_state.get("values_" + cloud_revision_key, {})
+    if online:
+        score_by_student = entry["initial_values"]
     rows = []
     for student in students:
         old = score_by_student.get(student["id"], {})
@@ -662,22 +754,24 @@ def score_entry_page():
         rows.append({"_student_id": student["id"], "Admission No.": student["admission_no"], "Student Name": student["name"],
                      first_label: first, second_label: second, "Raw total /100": total})
     frame = pd.DataFrame(rows)
-    with st.form("score_entry_form"):
+    for column in (first_label, second_label, "Raw total /100"):
+        frame[column] = pd.to_numeric(frame[column], errors="coerce").astype("float64")
+    with (nullcontext() if online else st.form("score_entry_form")):
         edited = st.data_editor(
             frame, hide_index=True, use_container_width=True, height=min(660, 44 + 36 * max(len(frame), 1)),
-            key=f"score_grid_{class_id}_{subject_id}_{report_type}_{term}_{session}_{st.session_state.get(cloud_revision_key, '') if cloud_revision_key else ''}",
+            key=entry["grid_key"] if online else f"score_grid_{class_id}_{subject_id}_{report_type}_{term}_{session}",
             column_config={
                 "_student_id": None,
                 "Admission No.": st.column_config.TextColumn(disabled=True),
                 "Student Name": st.column_config.TextColumn(disabled=True),
                 first_label: st.column_config.NumberColumn(first_label, min_value=0, max_value=first_max, step=0.5, format="%.1f"),
                 second_label: st.column_config.NumberColumn(second_label, min_value=0, max_value=second_max, step=0.5, format="%.1f"),
-                "Raw total /100": st.column_config.NumberColumn("Raw total /100", disabled=True, format="%.1f"),
+                "Raw total /100": None if online else st.column_config.NumberColumn("Raw total /100", disabled=True, format="%.1f"),
             },
             disabled=["_student_id", "Admission No.", "Student Name", "Raw total /100"],
         )
-        save = st.form_submit_button("Save scores", type="primary")
-    if save:
+        save = False if online else st.form_submit_button("Save scores", type="primary")
+    if online or save:
         invalid = []
         values = []
         for _, row in edited.iterrows():
@@ -691,26 +785,29 @@ def score_entry_page():
             second_test = second if report_type == "Mid-term Report" else None
             values.append((int(row["_student_id"]), first, second_test, exam))
         if invalid:
+            if online:
+                entry["invalid"] = True
             st.error("Please correct these values: " + " ".join(invalid[:5]))
+        elif online:
+            packed = {sid: {"first_score": first, "second_score": second, "exam_score": exam}
+                      for sid, first, second, exam in values if any(v is not None for v in (first, second, exam))}
+            autosave_online_entry(entry, packed, lambda: cloud_bridge.score_document(
+                class_id, subject_id, session, term, report_type, values))
         else:
             try:
-                if cloud_revision_key:
-                    st.session_state[cloud_revision_key] = cloud_bridge.save_online_scores(
-                        class_id, subject_id, session, term, report_type, values, st.session_state[cloud_revision_key])
-                    st.session_state["values_" + cloud_revision_key] = {
-                        sid: {"first_score": first, "second_score": second, "exam_score": exam}
-                        for sid, first, second, exam in values if any(v is not None for v in (first, second, exam))
-                    }
-                else:
-                    db.save_score_batch(class_id, subject_id, session, term, report_type, values)
+                db.save_score_batch(class_id, subject_id, session, term, report_type, values)
                 st.session_state.pop(f"class_transfer_{class_id}_{session}_{term}_{report_type}", None)
                 st.success(f"Saved all {len(values)} score row(s). You can edit them and save again if you spot a typing mistake.")
                 st.rerun()
             except (ValueError, sqlite3.Error) as err:
                 st.error(f"Scores could not be confirmed as saved. Reload the latest scores before retrying. {err}")
-    entered = sum(1 for item in rows if item["Raw total /100"] is not None and not pd.isna(item["Raw total /100"]))
+    shown = entry["saved_values"] if online else score_by_student
+    entered = sum(1 for item in shown.values() if item.get("first_score") is not None and
+                  item.get("second_score" if report_type == "Mid-term Report" else "exam_score") is not None)
     st.caption(f"{entered} of {len(students)} students have both assessment marks saved for this subject and report period.")
-    if cloud_store.mode() != "online":
+    if online:
+        send_class_entries(class_id, session, term, report_type)
+    else:
         with st.expander("Export saved class results"):
             st.caption("Save your score and rating changes first. This file includes all saved subjects and domain ratings for the selected class and period.")
             st.warning("The download contains student information. Keep it private and send it only to the school administrator.")
@@ -878,7 +975,7 @@ def cloud_sync_page():
                             try:
                                 apply = cloud_bridge.apply_scores if payload["kind"] == "scores" else cloud_bridge.apply_ratings
                                 apply(doc["key"], doc["revision"], payload, replace=confirmed)
-                                cloud_store.put_document(doc["key"], {"kind": "ack", "received_revision": doc["revision"]}, doc["revision"])
+                                cloud_bridge.acknowledge_submission(doc)
                                 st.success("Imported and cleared the cloud submission.")
                                 st.rerun()
                             except ValueError as err:
@@ -904,18 +1001,14 @@ def skills_ratings_page():
     domain = st.radio("Domain", ["Affective", "Psychomotor"], horizontal=True, key="skills_domain")
     traits = AFFECTIVE_TRAITS if domain == "Affective" else PSYCHOMOTOR_TRAITS
     trait = st.selectbox("Trait", traits, key=f"skills_trait_{domain}")
-    cloud_revision_key = None
-    if cloud_store.mode() == "online":
-        cloud_revision_key = "cloud_revision_" + cloud_bridge.rating_key(class_id, session, term, report_type, domain, trait)
-        reload_cloud = st.button("Reload latest online ratings", key=f"reload_{cloud_revision_key}")
-        if reload_cloud or cloud_revision_key not in st.session_state:
-            try:
-                revision, cloud_values = cloud_bridge.load_online_ratings(class_id, session, term, report_type, domain, trait)
-                st.session_state[cloud_revision_key] = revision
-                st.session_state["values_" + cloud_revision_key] = cloud_values
-            except ValueError as err:
-                st.error(str(err))
-                return
+    online = cloud_store.mode() == "online"
+    entry = None
+    if online:
+        scope = cloud_bridge.draft_scope(class_id, session, term, report_type)
+        key = cloud_bridge.rating_key(class_id, session, term, report_type, domain, trait)
+        entry = open_online_entry(scope, key, lambda payload: cloud_bridge.rating_values(class_id, payload))
+        if entry is None:
+            return
     st.caption("Rating scale · 1 Needs improvement · 2 Fair · 3 Good · 4 Very good · 5 Excellent")
     if notice := st.session_state.pop("skills_notice", None):
         st.success(notice)
@@ -927,8 +1020,8 @@ def skills_ratings_page():
             (class_id, session, term, report_type, domain, trait),
         )
     }
-    if cloud_revision_key:
-        saved = st.session_state.get("values_" + cloud_revision_key, {})
+    if online:
+        saved = entry["initial_values"]
     frame = pd.DataFrame([
         {"_student_id": student["id"], "Admission No.": student["admission_no"],
          "Student Name": student["name"], "Rating (1–5)": saved.get(student["id"])}
@@ -936,58 +1029,67 @@ def skills_ratings_page():
     ])
     frame["Rating (1–5)"] = pd.to_numeric(frame["Rating (1–5)"], errors="coerce").astype("float64")
     revision = st.session_state.get("skills_revision", 0)
-    with st.form("skills_entry_form"):
+    with (nullcontext() if online else st.form("skills_entry_form")):
         edited = st.data_editor(
             frame, hide_index=True, width="stretch", height=min(660, 44 + 36 * len(frame)),
-            key=f"skills_grid_{class_id}_{session}_{term}_{report_type}_{domain}_{trait}_{revision}_{st.session_state.get(cloud_revision_key, '') if cloud_revision_key else ''}",
+            key=entry["grid_key"] if online else f"skills_grid_{class_id}_{session}_{term}_{report_type}_{domain}_{trait}_{revision}",
             disabled=["_student_id", "Admission No.", "Student Name"],
             column_config={"_student_id": None,
                            "Rating (1–5)": st.column_config.NumberColumn("Rating (1–5)", min_value=1, max_value=5, step=1)},
         )
-        submit = st.form_submit_button("Save ratings", type="primary")
-    if submit:
+        submit = False if online else st.form_submit_button("Save ratings", type="primary")
+    if online or submit:
         updates = []
+        values = {}
         for _, row in edited.iterrows():
             value = as_float(row["Rating (1–5)"])
             if value is not None and (not value.is_integer() or not 1 <= value <= 5):
+                if online:
+                    entry["invalid"] = True
                 st.error(f"Enter a whole number from 1 to 5 for {row['Student Name']}.")
                 return
             student_id = int(row["_student_id"])
             rating = int(value) if value is not None else None
+            if rating is not None:
+                values[student_id] = rating
             previous = saved.get(student_id)
             if rating != previous:
                 updates.append((student_id, previous, rating))
-        try:
-            if cloud_revision_key:
-                values = dict(saved)
-                values.update({sid: rating for sid, previous, rating in updates})
-                st.session_state[cloud_revision_key] = cloud_bridge.save_online_ratings(
-                    class_id, session, term, report_type, domain, trait, students, values, st.session_state[cloud_revision_key])
-                st.session_state["values_" + cloud_revision_key] = values
-                count = len(updates)
-            else:
+        if online:
+            autosave_online_entry(entry, values, lambda: cloud_bridge.rating_document(
+                class_id, session, term, report_type, domain, trait, students, values))
+        else:
+            try:
                 count = db.save_rating_batch(class_id, session, term, report_type, domain, trait, updates)
-            st.session_state["skills_notice"] = f"Saved {count} rating change(s)."
-            st.session_state["skills_revision"] = revision + 1
-            st.rerun()
-        except (ValueError, sqlite3.Error) as err:
-            st.error(f"Ratings were not saved. {err}")
+                st.session_state["skills_notice"] = f"Saved {count} rating change(s)."
+                st.session_state["skills_revision"] = revision + 1
+                st.rerun()
+            except (ValueError, sqlite3.Error) as err:
+                st.error(f"Ratings were not saved. {err}")
 
+    saved = entry["saved_values"] if online else saved
     blank_students = [student["id"] for student in students if saved.get(student["id"]) is None]
     st.caption(f"{len(students) - len(blank_students)} of {len(students)} students have a rating for {trait}.")
     with st.expander("Fill blank ratings for this trait"):
         st.caption("Use this only when you have assessed every student with a blank rating at the same level. Existing ratings are kept. Save grid edits first.")
         fill_rating = st.selectbox("Rating to enter in blank cells", [1, 2, 3, 4, 5], index=None, key="skills_fill_rating")
-        if st.button("Fill and save blanks", disabled=fill_rating is None or not blank_students):
+        if st.button("Fill and save blanks", disabled=fill_rating is None or not blank_students or (online and ("pending_values" in entry or entry.get("invalid")))):
             try:
                 updates = [(student_id, None, fill_rating) for student_id in blank_students]
-                if cloud_revision_key:
+                if online:
                     values = dict(saved)
                     values.update({sid: rating for sid, previous, rating in updates})
-                    st.session_state[cloud_revision_key] = cloud_bridge.save_online_ratings(
-                        class_id, session, term, report_type, domain, trait, students, values, st.session_state[cloud_revision_key])
-                    st.session_state["values_" + cloud_revision_key] = values
-                    count = len(updates)
+                    revision, base = cloud_bridge.save_entry_draft(
+                        cloud_bridge.rating_document(class_id, session, term, report_type, domain, trait, students, values),
+                        entry["draft_revision"], entry["base_revision"], current_user["id"], current_user["role"] == "Administrator", online_catalog)
+                    entry.update(draft_revision=revision, base_revision=base, saved_values=values,
+                                 owner_id=entry["owner_id"] or current_user["id"], submitted=False)
+                    # Rebuild the grid from the saved values after filling the blanks.
+                    entry["initial_values"] = values
+                    epoch_key = "epoch_" + entry["state_key"]
+                    st.session_state[epoch_key] = st.session_state.get(epoch_key, 0) + 1
+                    entry["grid_seen"] = False
+                    st.rerun()
                 else:
                     count = db.save_rating_batch(class_id, session, term, report_type, domain, trait, updates, fill_blanks=True)
                 st.session_state["skills_notice"] = f"Filled {count} blank rating(s)."
@@ -995,6 +1097,8 @@ def skills_ratings_page():
                 st.rerun()
             except (ValueError, sqlite3.Error) as err:
                 st.error(f"Ratings were not saved. {err}")
+    if online:
+        send_class_entries(class_id, session, term, report_type)
 
 
 def report_data(student_id, session, term, report_type):

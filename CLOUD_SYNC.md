@@ -21,7 +21,9 @@ The laptop remains the permanent school record. Supabase holds the published ros
 
 ## Use and review
 
-- Teachers sign in to the online app, select the correct session, term, report type, class and subject, then select **Save scores**. Save Affective and Psychomotor ratings separately. Students are matched by admission number and name within the class and arm, regardless of entry order.
+- Teachers sign in to the online app and select the session, term, report type, class and subject. Each completed cell saves to an online draft when the teacher presses Enter or Tab or leaves the cell. A message below the grid confirms the save. Affective and Psychomotor ratings also save as drafts. Teachers can return to the same entry to continue or correct it.
+- When ready, select **Send my saved class entries to laptop**. This queues the teacher's saved scores and ratings for the selected class and report period. The administrator can send all saved entries for that class. Check the save message and resolve any errors before sending. **Reload saved entry** discards edits that failed to save and loads the latest online draft.
+- Students are matched by admission number and name within the class and arm, regardless of entry order. Drafts stay online until submitted and received by the laptop. The app clears the received draft and submission after a successful import, while preserving newer edits.
 - Keep the laptop administrator app open and online. **Cloud Sync** can also check immediately. Conflicts remain in the cloud for administrator review. Review the received marks in **Report Sheets** before printing.
 - After receipt, a teacher can enter a correction and save it again. The laptop preserves existing marks when incoming cells are blank. Changes that conflict with laptop edits require administrator review.
 - Term reports use CAT /30 and exams /70. Mid-term reports use two tests /50 each. Report generation applies the existing Junior 70% and Senior 60% benchmark rules.
