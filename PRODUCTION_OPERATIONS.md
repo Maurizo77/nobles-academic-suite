@@ -2,11 +2,15 @@
 
 ## How records move
 
-1. Teachers sign in online and enter only the classes and subjects assigned to them.
+1. The laptop administrator publishes selected classes for a specific academic session, term and report type in **Cloud Sync → Publish or remove an academic period**. Teachers see only their assigned classes and subjects in a published period.
 2. Completed cells save to an online draft. **Send my saved class entries to laptop** queues the submitted entries and clears their draft copies immediately.
 3. The laptop app, while running and connected, imports submissions into its local database in the background. Only after a successful local commit does it clear the submitted score payload in Supabase. A small receipt remains to prevent duplicate imports. The administrator can sign out while the laptop app continues running.
 4. Adjusted whole-number totals are stored on the laptop. Reports and senior CGPA use those totals. Original CAT, exam and test marks remain locally available for corrections and recalculation.
-5. Unsubmitted drafts expire after seven days without an edit when the app next performs cleanup. Queued submissions remain until the laptop receives them. Roster, staff accounts, configuration and small receipts remain in the cloud.
+5. Unsubmitted drafts expire after seven days without an edit when the app next performs cleanup. Queued submissions remain until the laptop receives them. Published rosters, staff accounts, configuration and small receipts remain in the cloud.
+
+Only the laptop administrator adds or changes students and subjects. Republish a period to distribute changes. Replacing or removing a publication clears its older unsent drafts. Submitted entries remain available for laptop import. An open teacher page checks for access changes every 15 seconds. Previously copied information cannot be recalled.
+
+The online app caches immutable publications by project and revision. It checks the current revision before loading and saving, and the database rejects writes against a withdrawn publication or changed access policy.
 
 Clearing a cloud payload does not remove copies already visible in a browser, screenshots, or copies retained under the provider's backup and log policies. Keep the laptop online during submission and check **Cloud Sync** for unresolved imports.
 
@@ -17,9 +21,9 @@ Schedule a short pause in teacher entry. Keep the existing deployment running un
 1. On the laptop, open **Settings & Backup → Backup / Restore → Create verified backup now**. Keep a copy on a separate drive.
 2. Open the updated laptop app and select **School Administration → Create or connect school identity**. Confirm the dedicated school's project. Copy the displayed school ID.
 3. The included `school_identity.json` pins the Nobles deployment to its project. For a different school's deployment, set `school_id` under that school's `[nobles_sync]` secrets. Keep the URL, key and mode private.
-4. In the dedicated project's Supabase SQL Editor, run `supabase_production_upgrade.sql`. On a brand-new project, run `supabase_setup.sql` first, then the production upgrade. Never rerun the original setup after the upgrade because it replaces the protected write function.
+4. In the dedicated project's Supabase SQL Editor, run `supabase_period_publication.sql` after `supabase_production_upgrade.sql`. On a brand-new project, run `supabase_setup.sql`, then the production upgrade, then the period publication upgrade. Never rerun the older scripts after the latest upgrade because they replace the protected write function.
 5. In the laptop app, open **School Administration → Teacher access**. Review the matched class teachers or assign each teacher's classes, subjects and ratings manually. Granting all subjects is optional and requires confirmation.
-6. Deploy the updated application to Streamlit only after the SQL and school ID are ready. Sign in as administrator and teacher, confirm the intended class access, and use synthetic marks for a complete submission and laptop receipt check before reopening entry.
+6. Publish the intended periods from the laptop. Sign in as administrator and teacher, confirm the intended class access, and use synthetic marks for a complete submission and laptop receipt check before reopening entry.
 
 Each school needs its own Supabase project, protected secrets, deployment and laptop database. The school ID detects a mismatched project. For separate local installations, use a distinct absolute `NOBLES_DATA_DIR` and Windows account or installation as appropriate. Keep each school's server key isolated. The default laptop database remains in the project's `data` folder.
 

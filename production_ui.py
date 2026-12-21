@@ -13,6 +13,7 @@ import governance
 import backup_service
 import score_cleanup
 import auth
+import cloud_bridge
 
 
 def _identity(cls):
@@ -40,16 +41,20 @@ def _remove_class(grants, identity):
 
 def _access_controls(document, user):
     st.subheader("Teacher access")
-    staff_doc, catalog_doc = store.get_document("staff"), store.get_document("catalog")
-    if not staff_doc or not catalog_doc:
-        st.info("Enable online staff accounts and publish the school roster in Cloud Sync first.")
+    if store.mode() != "local":
+        st.info("Manage teacher class and subject assignments in the laptop administrator app.")
         return
+    staff_doc = store.get_document("staff")
+    if not staff_doc:
+        st.info("Enable online staff accounts in Cloud Sync first.")
+        return
+    catalog = cloud_bridge.catalog_snapshot()
     teachers = [a for a in staff_doc["payload"]["accounts"] if a["role"] == "Teacher" and a["active"]]
-    classes = catalog_doc["payload"]["classes"]
-    subjects = catalog_doc["payload"]["subjects"]
+    classes = catalog["classes"]
+    subjects = catalog["subjects"]
     grants = document["payload"].get("grants", {})
     if not teachers or not classes:
-        st.info("Publish active teacher accounts and classes in Cloud Sync first.")
+        st.info("Publish active teacher accounts and add classes on the laptop first.")
         return
     st.caption("Teachers can enter only the classes and subjects assigned here. Administrators retain full access.")
     with st.expander("Assign class teachers from the published roster"):

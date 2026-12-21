@@ -66,7 +66,7 @@ def create_or_attach(school_name, requested_id=None):
         if existing_pin:
             raise ValueError("The pinned school configuration is missing from this project.")
         catalog = store.get_document("catalog")
-        if catalog and norm(catalog["payload"].get("school")) != norm(name):
+        if catalog and catalog["payload"].get("kind") == "catalog" and norm(catalog["payload"].get("school")) != norm(name):
             raise ValueError("The published roster belongs to a different school.")
         requested_id = requested_id or store.deployment_school_id(store.project_url())
         school_id = str(UUID(requested_id)) if requested_id else str(uuid4())
@@ -127,8 +127,8 @@ def _require_protocol(project):
         version = store.protocol_version()
     except ValueError:
         raise ValueError("Run supabase_production_upgrade.sql in this school's Supabase SQL Editor first.") from None
-    if version < 2:
-        raise ValueError("Run supabase_production_upgrade.sql in this school's Supabase SQL Editor first.")
+    if version < 3:
+        raise ValueError("Run supabase_period_publication.sql in this school's Supabase SQL Editor first.")
 
 
 def grants_for(document, staff_id):
@@ -149,7 +149,7 @@ def can_subject(document, staff_id, identity, subject):
 def require_payload(staff_id, administrator, payload):
     document = require_writable()
     if administrator:
-        return
+        return document
     if not document:
         raise ValueError("Teacher access requires a configured school connection.")
     identity = payload["class"]
@@ -157,6 +157,7 @@ def require_payload(staff_id, administrator, payload):
                else can_class(document, staff_id, identity, ratings=True))
     if not allowed:
         raise ValueError("You do not have permission to enter this class or subject.")
+    return document
 
 
 def check_seats(accounts):

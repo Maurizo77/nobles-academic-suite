@@ -26,6 +26,7 @@ import local_vault
 import backup_service
 import production_ui
 import sync_worker
+import published_catalog as publications
 from assessment_rules import AFFECTIVE_TRAITS, PSYCHOMOTOR_TRAITS, DOMAIN_TRAITS
 from principal_comments import automatic_principal_comment
 from report_readiness import class_report_readiness
@@ -51,7 +52,7 @@ try:
     sync_config = dict(st.secrets.get("nobles_sync", {}))
 except Exception:
     sync_config = {}
-online_catalog = None
+publications.reset()
 if os.getenv("NOBLES_SYNC_MODE"):
     sync_config = {"mode": os.getenv("NOBLES_SYNC_MODE"), "url": os.getenv("NOBLES_SYNC_URL", ""),
                    "secret_key": os.getenv("NOBLES_SYNC_SECRET_KEY", ""), "school_id": os.getenv("NOBLES_SCHOOL_ID", "")}
@@ -74,7 +75,7 @@ try:
     if cloud_store.mode() == "online":
         if school_profile and cloud_store.school_pin() and db.setting("school_name") != school_profile["payload"]["school_name"]:
             db.set_setting("school_name", school_profile["payload"]["school_name"])
-        online_catalog = cloud_bridge.prepare_online()
+        cloud_bridge.prepare_online()
     elif cloud_store.mode() == "local":
         sync_worker.start(cloud_store.configuration())
 except (sqlite3.Error, OSError, ValueError) as err:
@@ -134,6 +135,8 @@ def as_dict(row):
 
 
 def active_classes(level=None):
+    if cloud_store.mode() == "online":
+        return [c for c in publications.classes() if level is None or c["level"] == level]
     sql = "SELECT * FROM classes WHERE active=1"
     params = ()
     if level:
@@ -170,6 +173,8 @@ def select_class(label="Class and arm", level=None, key="class_select", include_
 
 
 def students_for_class(class_id, active_only=False):
+    if cloud_store.mode() == "online":
+        return publications.students(class_id)
     sql = "SELECT * FROM students WHERE class_id=?"
     if active_only:
         sql += " AND active=1"
@@ -190,6 +195,8 @@ def students_for_report_class(class_id, session, term, report_type):
 
 
 def students_for_score_entry(class_id, session, term, report_type):
+    if cloud_store.mode() == "online":
+        return publications.students(class_id)
     return [dict(row) for row in db.rows(
         "SELECT st.* FROM students st WHERE st.class_id=? AND st.active=1 AND NOT EXISTS ("
         "SELECT 1 FROM reports r WHERE r.student_id=st.id AND r.session=? AND r.term=? "
@@ -200,6 +207,8 @@ def students_for_score_entry(class_id, session, term, report_type):
 
 
 def subjects_for_level(level, active_only=True):
+    if cloud_store.mode() == "online":
+        return publications.subjects(level)
     sql = "SELECT * FROM subjects WHERE level=?"
     if active_only:
         sql += " AND active=1"
@@ -250,6 +259,56 @@ def render_context(prefix):
     with third_col:
         report_type = st.selectbox("Report type", REPORT_TYPES, key=f"{prefix}_type")
     return session, term, report_type
+
+
+@st.fragment(run_every="15s")
+def publication_watch(key, revision, access_revision):
+    """Refresh the whole page when a publication or permission changes."""
+    try:
+        changed = cloud_store.get_revision(key) != revision
+        if current_user["role"] != "Administrator":
+            changed = changed or cloud_store.get_revision("governance") != access_revision
+    except ValueError:
+        changed = True
+    if changed:
+        publications.clear_cache()
+        clear_online_entries()
+        st.rerun(scope="app")
+
+
+def clear_online_entries():
+    for name in list(st.session_state):
+        if name.startswith(("online_entry_", "epoch_online_entry_", "grid_online_entry_")):
+            st.session_state.pop(name, None)
+    st.session_state.pop("active_publication_marker", None)
+
+
+def load_online_period(session, term, report_type):
+    if cloud_store.mode() != "online":
+        return True
+    try:
+        document = publications.activate(session, term, report_type)
+        if not document:
+            clear_online_entries()
+            st.info("The administrator has not published data for this period. Choose another period or contact the administrator.")
+            return False
+        access_revision = teacher_access["revision"] if teacher_access else None
+        marker = (document["key"], document["revision"], access_revision)
+        if st.session_state.get("active_publication_marker") != marker:
+            clear_online_entries()
+            st.session_state["active_publication_marker"] = marker
+        publication_watch(document["key"], document["revision"], access_revision)
+        return True
+    except ValueError as err:
+        clear_online_entries()
+        st.warning(f"This period could not be loaded. {err}")
+        return False
+
+
+def class_by_id(class_id):
+    if cloud_store.mode() == "online":
+        return next((c for c in publications.classes() if c["id"] == class_id), {})
+    return as_dict(db.one("SELECT * FROM classes WHERE id=?", (class_id,)))
 
 
 def grade_rows():
@@ -375,12 +434,16 @@ def dashboard():
 
 def online_dashboard():
     st.title("Nobles Academic Suite")
-    st.caption(f"{db.setting('school_name', APP_TITLE)} · Administrator dashboard")
+    st.caption("Administrator dashboard · Published academic period")
+    session, term, report_type = render_context("online_dashboard")
+    if not session or not load_online_period(session, term, report_type):
+        return
+    classes = publications.classes()
     counts = [
-        ("Active students", db.one("SELECT COUNT(*) FROM students WHERE active=1")[0]),
-        ("Classes and arms", db.one("SELECT COUNT(*) FROM classes WHERE active=1")[0]),
-        ("Junior subjects", db.one("SELECT COUNT(*) FROM subjects WHERE level='Junior' AND active=1")[0]),
-        ("Senior subjects", db.one("SELECT COUNT(*) FROM subjects WHERE level='Senior' AND active=1")[0]),
+        ("Published students", sum(len(publications.students(c["id"])) for c in classes)),
+        ("Classes and arms", len(classes)),
+        ("Junior subjects", len(publications.subjects("Junior"))),
+        ("Senior subjects", len(publications.subjects("Senior"))),
     ]
     for column, (label, value) in zip(st.columns(4), counts):
         column.metric(label, value)
@@ -390,10 +453,13 @@ def online_dashboard():
 def online_roster_page():
     st.title("Classes & Students")
     st.caption("Published school roster · Changes are managed on the administrator laptop.")
+    session, term, report_type = render_context("online_roster")
+    if not session or not load_online_period(session, term, report_type):
+        return
     class_id = select_class(key="online_roster_class")
     if class_id is None:
         return
-    cls = db.one("SELECT class_teacher FROM classes WHERE id=?", (class_id,))
+    cls = class_by_id(class_id)
     students = students_for_class(class_id, active_only=True)
     st.write(f"**Class teacher:** {cls['class_teacher'] or 'Not assigned'}")
     st.caption(f"{len(students)} active student(s)")
@@ -405,6 +471,9 @@ def online_roster_page():
 def online_subjects_page():
     st.title("Subjects")
     st.caption("Published subject lists · Edit the official lists on the administrator laptop.")
+    session, term, report_type = render_context("online_subjects")
+    if not session or not load_online_period(session, term, report_type):
+        return
     level = st.radio("Education level", ["Junior", "Senior"], horizontal=True, key="online_subject_level")
     subjects = subjects_for_level(level)
     st.caption(f"{len(subjects)} active subject(s)")
@@ -733,7 +802,7 @@ def autosave_online_entry(state, values, build_payload):
             try:
                 payload = build_payload()
                 revision, base = cloud_bridge.save_entry_draft(payload, state["draft_revision"], state["base_revision"],
-                                                               current_user["id"], current_user["role"] == "Administrator", online_catalog)
+                                                               current_user["id"], current_user["role"] == "Administrator")
                 state.update(draft_revision=revision, base_revision=base, saved_values=values,
                              owner_id=state["owner_id"] or current_user["id"], submitted=False, expired=False)
                 for field in ("pending_values", "failed_values", "save_error"):
@@ -792,12 +861,12 @@ def score_entry_page():
         st.warning(str(err))
         return
     session, term, report_type = render_context("score")
-    if session is None:
+    if session is None or not load_online_period(session, term, report_type):
         return
     class_id = select_class(key="scores_class")
     if class_id is None:
         return
-    cls = as_dict(db.one("SELECT * FROM classes WHERE id=?", (class_id,)))
+    cls = class_by_id(class_id)
     students = students_for_score_entry(class_id, session, term, report_type)
     subjects = subjects_for_level(cls["level"])
     if current_user["role"] != "Administrator":
@@ -827,12 +896,12 @@ def score_entry_page():
     st.info(f"{first_label} is out of {first_max} and {second_label} is out of {second_max}. "
             f"The report applies the {benchmark}% benchmark to complete totals for this class and arm.")
     score_by_student = {}
-    for row in db.rows(
+    for row in ([] if online else db.rows(
         "SELECT r.student_id,sc.first_score,sc.second_score,sc.exam_score FROM reports r "
         "JOIN scores sc ON sc.report_id=r.id "
         "WHERE r.class_id_snapshot=? AND sc.subject_id=? AND r.session=? AND r.term=? AND r.report_type=?",
         (class_id, subject_id, session, term, report_type),
-    ):
+    )):
         score_by_student[int(row["student_id"])] = dict(row)
     if online:
         score_by_student = entry["initial_values"]
@@ -985,6 +1054,8 @@ def local_cloud_watch():
 
 def cloud_sync_page():
     st.title("Cloud Sync")
+    if notice := st.session_state.pop("period_notice", None):
+        st.info(notice)
     if st.session_state.pop("connection_update_notice", False):
         st.success("The saved laptop connection was updated securely.")
     mode = cloud_store.mode()
@@ -998,7 +1069,7 @@ def cloud_sync_page():
             if submitted:
                 try:
                     cloud_store.configure({"mode": "local", "url": url.strip(), "secret_key": key.strip()})
-                    cloud_store.get_document("catalog")
+                    cloud_store.get_document("connection-probe")
                     local_vault.save_connection(url.strip(), key.strip())
                     st.success("Connection saved securely on this laptop.")
                     st.rerun()
@@ -1064,27 +1135,53 @@ def cloud_sync_page():
                 st.success(f"{added} teacher account(s) published. {unchanged} already matched.")
             except ValueError as err:
                 st.error(str(err))
-    st.subheader("Publish the school roster")
-    st.caption("Publishing sends active student names, admission numbers, sex, class and arm, class teacher names and the subject list to the Nobles Supabase project. It replaces the cloud roster snapshot.")
+    st.subheader("Publish or remove an academic period")
+    st.caption("Only the selected period and classes become available online. Student and subject changes are made on this laptop.")
+    session, term, report_type = render_context("publish_period")
+    if not session:
+        return
     try:
-        current = cloud_store.get_document("catalog")
+        current = cloud_store.get_document(publications.period_key(session, term, report_type))
         revision = current["revision"] if current else 0
+        published = bool(current and current["payload"].get("kind") == "period_catalog")
         classes = active_classes()
         teachers = db.rows("SELECT display_name FROM staff_accounts WHERE role='Teacher' AND active=1")
         matched = [c["id"] for c in classes if c["class_teacher"] and sum(
             governance.norm(t["display_name"]) == governance.norm(c["class_teacher"]) for t in teachers) == 1]
-        selection = st.multiselect("Classes to publish", [c["id"] for c in classes], default=matched,
-                                   format_func=lambda i: class_label(next(c for c in classes if c["id"] == i)))
+        ids = [c["id"] for c in classes]
+        prior = [c["id"] for c in current["payload"]["classes"] if c["id"] in ids] if published else matched
+        selection = st.multiselect("Classes to publish", ids, default=prior,
+                                   format_func=lambda i: class_label(next(c for c in classes if c["id"] == i)),
+                                   key=f"publish_classes_{session}_{term}_{report_type}_{revision}")
         count = sum(db.one("SELECT COUNT(*) FROM students WHERE class_id=? AND active=1", (i,))[0] for i in selection)
-        st.write(f"Selected · {len(selection)} classes · {count} students")
-        consent = st.checkbox("I authorize publishing these selected classes and their students to Nobles Supabase.",
-                              key="roster_consent_" + "_".join(map(str, sorted(selection))))
-        if current:
-            st.warning("A cloud roster already exists. Check that this installation contains all intended classes and students before replacing it.")
-        if st.button("Publish selected school roster", disabled=not consent or not selection):
-            cloud_bridge.publish_catalog(revision, selection)
-            st.success("School roster published.")
+        st.write(f"Selected · {len(selection)} classes · {count} students · {len(db.rows('SELECT id FROM subjects WHERE active=1'))} subjects")
+        st.caption("Publishing includes names, admission numbers, sex, class and arm, class teachers and active subjects. Replacing a publication clears its older unsent drafts.")
+        consent = st.checkbox("I authorize publishing these classes and subjects for this period to Nobles Supabase.",
+                              key=f"period_consent_{session}_{term}_{report_type}_{revision}_{'_'.join(map(str, sorted(selection)))}")
+        if st.button("Publish selected period", disabled=not consent or not selection, type="primary"):
+            new_revision = cloud_bridge.publish_period(session, term, report_type, selection, revision)
+            try:
+                cloud_bridge.clear_period_drafts(session, term, report_type, new_revision)
+                st.session_state["period_notice"] = "Period published. Teachers can access their assigned classes and subjects."
+            except ValueError as err:
+                st.session_state["period_notice"] = f"Period published. Older draft cleanup needs attention. {err}"
             st.rerun()
+        if published:
+            st.warning("Removing this period withdraws teacher access and clears its unsent drafts. Submitted entries and laptop records are kept.")
+            remove = st.checkbox("I confirm removal of this period from teacher access.", key=f"remove_period_{session}_{term}_{report_type}_{revision}")
+            if st.button("Remove published period", disabled=not remove):
+                new_revision = cloud_bridge.withdraw_period(session, term, report_type, revision)
+                try:
+                    cleared = cloud_bridge.clear_period_drafts(session, term, report_type, new_revision)
+                    st.session_state["period_notice"] = f"Period removed from teacher access. Cleared {cleared} unsent drafts."
+                except ValueError as err:
+                    st.session_state["period_notice"] = f"Period removed. Draft cleanup needs attention. {err}"
+                st.rerun()
+        elif current:
+            st.info("This period is currently withdrawn.")
+            if st.button("Retry withdrawn draft cleanup"):
+                cleared = cloud_bridge.clear_period_drafts(session, term, report_type, revision)
+                st.success(f"Cleared {cleared} older unsent drafts.")
         if mode == "local":
             pending = cloud_store.list_documents("score:", "scores") + cloud_store.list_documents("rating:", "ratings")
             if pending:
@@ -1121,7 +1218,7 @@ def skills_ratings_page():
         return
     st.caption("Record each student's observed skills and behaviour. Saved ratings appear on their report sheet.")
     session, term, report_type = render_context("skills")
-    if session is None:
+    if session is None or not load_online_period(session, term, report_type):
         return
     class_id = select_class(key="skills_class")
     if class_id is None:
@@ -1145,7 +1242,7 @@ def skills_ratings_page():
     st.caption("Rating scale · 1 Needs improvement · 2 Fair · 3 Good · 4 Very good · 5 Excellent")
     if notice := st.session_state.pop("skills_notice", None):
         st.success(notice)
-    saved = {
+    saved = {} if online else {
         int(row["student_id"]): row["rating"] for row in db.rows(
             "SELECT r.student_id,rt.rating FROM reports r JOIN students st ON st.id=r.student_id "
             "JOIN ratings rt ON rt.report_id=r.id WHERE COALESCE(r.class_id_snapshot,st.class_id)=? "
@@ -1214,7 +1311,7 @@ def skills_ratings_page():
                     values.update({sid: rating for sid, previous, rating in updates})
                     revision, base = cloud_bridge.save_entry_draft(
                         cloud_bridge.rating_document(class_id, session, term, report_type, domain, trait, students, values),
-                        entry["draft_revision"], entry["base_revision"], current_user["id"], current_user["role"] == "Administrator", online_catalog)
+                        entry["draft_revision"], entry["base_revision"], current_user["id"], current_user["role"] == "Administrator")
                     entry.update(draft_revision=revision, base_revision=base, saved_values=values,
                                  owner_id=entry["owner_id"] or current_user["id"], submitted=False)
                     # Rebuild the grid from the saved values after filling the blanks.
